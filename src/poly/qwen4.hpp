@@ -179,6 +179,10 @@ private:
     size_t work_halves_ = 0;
     float *iqr_ = nullptr, *iq_ = nullptr, *ikr_ = nullptr, *iscore_ = nullptr, *part_ = nullptr;
     int32_t* sel_ = nullptr;
+    unsigned char* tmask_ = nullptr;   ///< a prompt batch's sparse attention: its tiles' picked blocks
+    size_t tmask_bytes_ = 0;
+    int32_t* tlist_ = nullptr;
+    int* tcount_ = nullptr;
     float* emb_ = nullptr;     ///< a call's gathered n-gram rows, ple_heads * ple_dim a token
     float* h_emb_ = nullptr;   ///< pinned: the same, gathered on the host
     void* ev_emb_ = nullptr;   ///< marks the copy out of h_emb_

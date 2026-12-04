@@ -372,6 +372,15 @@ void Qwen4::assign_scratch() {
             head_exact_ = (float*) dmalloc(r * (size_t) n_vocab_ * sizeof(float), "head check");
     }
     emb_ = fbuf(n * std::max(1, ple_heads_ * ple_dim_));
+    const char* tiles_env = std::getenv("Q4_TILES");
+    if (rows_ >= kStageRows && !tmask_ && scratch_ && !(tiles_env && std::atoi(tiles_env) == 0)) {
+        const int tiles = (rows_ + q4_tile_tokens() - 1) / q4_tile_tokens();
+        tmask_bytes_ = q4_tile_mask_bytes(rows_, opt_.max_context, kpool_);
+        tmask_ = (unsigned char*) dmalloc(tmask_bytes_, "the sparse attention's tiles");
+        tlist_ = (int32_t*) dmalloc((size_t) tiles * q4_tile_list_stride(idx_top_k_ / kpool_) * sizeof(int32_t),
+                                    "the sparse attention's tiles");
+        tcount_ = (int*) dmalloc((size_t) tiles * sizeof(int), "the sparse attention's tiles");
+    }
 }
 
 // The hyper-connection mixer of n tokens' streams r: their gated mean into out (n_embd a token), and the scatter
@@ -639,6 +648,14 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
     const bool q8c = q8();
     const Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
     const Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
+    const float ascale = 1.f / std::sqrt((float) head_dim_);
+    // a prompt batch: tiles of consecutive tokens over the union of their picks, on the tensor cores (Q4_TILES=0:
+    // a token at a time, as a few tokens go)
+    if (n >= kStageRows && !a0 && tmask_ &&
+        q4_sel_attend_tiles(q_ + (size_t) first * hq, B.keys, B.vals, kq, vq, sel_, sel_stride_, n_top, kpool_, p0, n,
+                            tmask_, tmask_bytes_, tlist_, tcount_, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_,
+                            ascale, st_))
+        return;
     const int splits = n <= kSplitTokens ? kSplits : 1;
     q4_sel_attend(q_ + (size_t) first * hq, B.keys, B.vals, kq, vq, sel_, sel_stride_, n_top, kpool_, p0, n, part_,
                   splits, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_, 1.f / std::sqrt((float) head_dim_), st_,

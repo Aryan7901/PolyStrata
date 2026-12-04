@@ -65,5 +65,17 @@ void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 
                    int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
                    int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at = nullptr);
 size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim);
+/// q4_sel_attend() for a prompt batch (no splits, no `at`): tiles of q4_tile_tokens() consecutive tokens attend
+/// together over the union of their picked blocks, each row masked to its own token's picks and causally, on the
+/// tensor cores (the queries and the softmax weights as halves, q8_0 codes exact).  masks: q4_tile_mask_bytes() bytes
+/// of scratch; list: tiles * q4_tile_list_stride() ints; count: tiles ints.  False, with nothing enqueued, for a
+/// shape it does not take (8 query heads a key head, heads of 256) or masks too small.
+bool q4_sel_attend_tiles(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
+                         int sel_stride, int n_top, int kpool, int64_t pos, int n, unsigned char* masks,
+                         size_t mask_bytes, int32_t* list, int* count, float* out, int dim, int n_head, int kv_heads,
+                         float scale, void* stream);
+size_t q4_tile_mask_bytes(int rows, int max_context, int kpool);
+int q4_tile_list_stride(int n_top);
+int q4_tile_tokens();
 
 }  // namespace strata::poly
