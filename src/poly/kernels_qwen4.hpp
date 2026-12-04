@@ -1,0 +1,63 @@
+// src/poly/kernels_qwen4.hpp - Qwen4's kernels (llama.cpp architecture "qwen4exp"): the hyper-connection mixer and
+// its write-back, the n-gram embedding (PLE) of layer 1, and QSA, the sparse attention over the picked blocks of
+// four cells.  The reference for every formula is llama.cpp's qwen4exp graph (src/models/qwen4exp.cpp) and its
+// k-pool bookkeeping (src/llama-memory-hybrid-idx.cpp).  Every call enqueues on `stream` and returns.
+#pragma once
+
+#include "strata/poly/kernels.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly {
+
+// ---- hyper-connections: hc residual streams of n_embd values a token, row after row
+
+/// y[row][s][i] = r[row][s][i] / sqrt(mean_i r[row][s]^2 + eps) * w[s * n_embd + i]: each stream normed on its own,
+/// with its own weights (llama.cpp's grouped RMS norm with an [n_embd, hc] gamma).
+void q4_hc_norm(const float* r, const float* w, float* y, int n_embd, int hc, int rows, float eps, void* stream);
+/// The low-rank projection's output li (lr + extra values a row): lo = silu(li[0, lr) / hc), and inject = li[lr,
+/// lr + extra) / hc when extra > 0 (the hc scatter logits of a layer's mixer; the output mixer has none).
+void q4_hc_lo(const float* li, float* lo, float* inject, int lr, int extra, int hc, int rows, void* stream);
+/// out[row][i] = mean over the streams s of xn[row][s][i] * sigmoid(gate[row][s][i]).
+void q4_hc_mean(const float* xn, const float* gate, float* out, int n_embd, int hc, int rows, void* stream);
+/// r[row][s][i] += x[row][i] * 2 * sigmoid(inject[row][s]).
+void q4_hc_post(const float* x, const float* inject, float* r, int n_embd, int hc, int rows, void* stream);
+
+// ---- the n-gram embedding (PLE)
+
+/// For each token and stream: g = <rmsnorm(key_s) * nk_s, rmsnorm(r_s) * nq_s> / sqrt(n_embd), gate =
+/// sigmoid(sign(g) * sqrt(max(|g|, 1e-6))), gated[row][s] = value[row] * gate.  key: hc * n_embd a row; value:
+/// n_embd a row; r: the residual streams.
+void q4_ple_gate(const float* key, const float* r, const float* nk, const float* nq, const float* value, float* gated,
+                 int n_embd, int hc, int rows, float eps, void* stream);
+/// The causal depthwise convolution of x (ch values a token) with `taps` taps `dil` tokens apart, w (taps, ch) a
+/// channel's taps together, oldest first; hist: the (taps - 1) * dil inputs before the call, oldest first, a row of ch
+/// each, advanced here.  r[row] += gated[row] + silu(conv).  snap/stride/snaps: as conv4_silu's.
+void q4_ple_conv(const float* x, const float* gated, float* hist, const float* w, float* r, int ch, int taps, int dil,
+                 int rows, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+
+// ---- QSA: the indexer and the attention over the picked cells
+
+/// The raw indexer keys of `rows` tokens from position `pos` (or *at), rounded to fp16, into ring row p % ring_rows.
+void q4_idx_store(const float* key, uint16_t* ring, int ring_rows, int dim, int64_t pos, const long long* at,
+                  int rows, void* stream);
+/// For each position of the call that ends a block of kpool: the block's key, the mean of its kpool raw keys,
+/// RMS-normed with w, turned by the block's first position (NeoX pairs on the first n_rot values) and rounded to
+/// fp16, into pool[block].
+void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const float* w, int dim, int kpool, int n_rot,
+                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream);
+/// score[t][b] = scale * sum_h relu(q[t][h] . pool[b]) for the blocks b complete at token t ((pos + t + 1) / kpool of
+/// them); a token's scores start score_stride apart.  q: n_head * dim a token, dim 128.
+void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_stride, int dim, int n_head,
+                  int kpool, float scale, int64_t pos, int rows, void* stream);
+/// Attention of `rows` tokens over the cache rows each one picked: token t's list is sel[t * sel_stride ...], n_top *
+/// kpool rows and then the (pos + t + 1) % kpool rows of its own incomplete block.  The caches are fp16 (kc, vc) or
+/// q8_0 (kq, vq codes not null), kv_heads * dim values a row; any row may be read.  part: scratch of rows * n_head *
+/// splits * (dim + 2) floats when splits > 1.  out: n_head * dim a token.
+void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
+                   int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
+                   int dim, int n_head, int kv_heads, float scale, void* stream);
+size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim);
+
+}  // namespace strata::poly

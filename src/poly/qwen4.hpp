@@ -1,0 +1,139 @@
+// src/poly/qwen4.hpp - Qwen4 (llama.cpp architecture "qwen4exp"): Qwen4-35B-A3B and its family.
+//
+// Four residual streams joined by hyper-connections: before each token mixer and each FFN a mixer norms every
+// stream, weighs the streams by a low-rank gate and averages them into the block's input, and the block's output
+// goes back into each stream with a weight of its own.  Three layers in four have Qwen3.5's gated delta net (with a
+// sigmoid output gate); the fourth has gated attention with QSA, which attends only to the blocks of four cells an
+// indexer picks.  Layer 1 adds an n-gram embedding (PLE) to the streams.  Every FFN is routed experts with a gated
+// shared one.  One more block after the model's guesses ahead.
+#pragma once
+
+#include "engine.hpp"
+
+#include <array>
+#include <vector>
+
+namespace strata::poly {
+
+class Qwen4 final : public Engine {
+public:
+    size_t card_row_bytes() const override;
+    void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
+    void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+
+protected:
+    void load_geometry() override;
+    void load_layer(int il) override;
+    void begin_pass() override;
+    void check_draft_block() override;
+    size_t recurrent_floats() const override;
+    bool snaps_spread() const override { return true; }
+    int guess_vocab() const override { return 131072; }
+    size_t extra_bytes() const override;
+    void load_extra(const uint8_t* src, int64_t pos) override;
+    void save_layer(int il, int64_t pos, uint8_t* dst) override;
+    void alloc_caches() override;
+    void assign_scratch() override;
+    int widest() const override;
+    int streams() const override { return hc_; }
+    void layer_head(Layer& L, int il, int n) override;
+    void layer_tail(Layer& L, int il, int n) override;
+    void shift_rows(ptrdiff_t by) override;
+    void output_rows(int first, int rows, float* h) override;
+    void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    bool route_card(int il, int n, int32_t* ids, float* w) override;
+    void moe_shared(const Layer& L, int il, int n) override;
+    void block_attend(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n) override;
+    bool out_norm() const override { return false; }
+
+private:
+    /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
+    /// its last rows, for a layer's mixers) and its up projection.
+    struct Hc {
+        Dev norm, down, up;
+    };
+    /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
+    struct Block {
+        bool gdn = false, ple = false;
+        Hc hc_attn, hc_ffn;
+        Dev wo;
+        // gated delta net
+        Dev wqkv, wz, conv, dt, a, alpha, beta, o_norm;
+        float* past = nullptr;   ///< the convolution's: 3 * conv_dim
+        float* s = nullptr;      ///< v_heads * s_dim * s_dim
+        // attention
+        Dev wq, wk, wv, q_norm, k_norm;
+        uint16_t* keys = nullptr;   ///< fp16 caches (debugging fallback, --kv f16)
+        uint16_t* vals = nullptr;
+        int8_t* k_codes = nullptr;   ///< q8_0 caches
+        uint16_t* k_scales = nullptr;
+        int8_t* v_codes = nullptr;
+        uint16_t* v_scales = nullptr;
+        // QSA's indexer
+        Dev iq, ik, iq_norm, ik_norm;
+        uint16_t* pool = nullptr;   ///< a block's key a kpool rows, fp16
+        uint16_t* ring = nullptr;   ///< the latest ring_ rows' raw keys, fp16
+        // the n-gram embedding
+        Dev ple_key, ple_value, ple_nk, ple_nq, ple_nc, ple_conv;
+        float* hist = nullptr;   ///< the convolution's last (taps - 1) * dil inputs, hc * n_embd each
+        Dev sh_gate_inp;
+        // the draft block
+        Dev eh_proj, enorm, hnorm;
+        Hc head;
+    };
+
+    void hc_mix(const Hc& h, const float* r, float* out, float* inject, int n);
+    void gdn(Block& B, int n);
+    void attn(Block& B, int64_t pos, int n);
+    void attn_store(Block& B, int64_t pos, int n);
+    void qsa_store(Block& B, int64_t pos, int n);
+    void dense_attend(Block& B, int64_t pos, int n);
+    void sparse_attend(Block& B, int64_t pos, int first, int n);
+    void ple(Block& B, int n);
+    int32_t ple_token(int64_t row) const;
+    bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
+
+    std::vector<Block> blocks_;   ///< one a layer of layers_
+    Hc out_hc_;                   ///< the output's mixer, which is its norm
+    int hc_ = 4, lr_ = 0;
+    int n_head_ = 0, n_kv_ = 0, head_dim_ = 0, n_rot_ = 0;
+    float theta_scale_ = 0;
+    int sections_ = 1;
+    int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
+    int n_gdn_ = 0, n_attn_ = 0, n_ple_ = 0;
+    // QSA
+    int idx_heads_ = 0, idx_dim_ = 0, idx_top_k_ = 0, kpool_ = 0;
+    int ring_ = 0;           ///< the rows of a layer's ring: a call's and the block before it
+    int score_stride_ = 0;   ///< one token's indexer scores
+    int score_rows_ = 0;     ///< the tokens whose scores iscore_ holds at once
+    int sel_stride_ = 0;
+    int dense_last_ = 0;     ///< the last position whose QSA attention is plain causal attention
+    int chunk_ = 1;          ///< tokens attend() takes at a time
+    // PLE
+    int ple_layer_ = -1, ngram_ = 0, per_gram_ = 0, ple_heads_ = 0, ple_dim_ = 0, ple_taps_ = 0;
+    int32_t ple_eos_ = -1, ple_img_ = -1;
+    std::array<uint64_t, 8> ple_mult_{};
+    std::vector<uint64_t> ple_off_, ple_voc_;
+    const uint8_t* ple_tab_ = nullptr;   ///< the table in the mapped file
+    size_t ple_row_ = 0;                 ///< a row's bytes
+    uint32_t ple_type_ = 0;
+    uint64_t ple_rows_ = 0;
+    std::vector<int32_t> toks_;          ///< the bound sequence's tokens by position (PLE reads the ones before)
+    std::vector<int32_t> ple_idx_;       ///< a call's table rows
+
+    // device scratch
+    float *xh_ = nullptr, *li_ = nullptr, *lo_ = nullptr, *gate_ = nullptr, *inj_a_ = nullptr, *inj_f_ = nullptr;
+    float *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
+    float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
+          *score_ = nullptr, *sg_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr;
+    size_t work_halves_ = 0;
+    float *iqr_ = nullptr, *iq_ = nullptr, *ikr_ = nullptr, *iscore_ = nullptr, *part_ = nullptr;
+    int32_t* sel_ = nullptr;
+    float* emb_ = nullptr;     ///< a call's gathered n-gram rows, ple_heads * ple_dim a token
+    float* h_emb_ = nullptr;   ///< pinned: the same, gathered on the host
+    void* ev_emb_ = nullptr;   ///< marks the copy out of h_emb_
+    float* dh_ = nullptr;      ///< the draft block's concatenated [enorm(e) ; hnorm(h)] rows, hc of them
+};
+
+}  // namespace strata::poly

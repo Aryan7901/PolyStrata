@@ -2511,7 +2511,9 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
-// One block a token and value head: the output's norm, its weights and the gate.
+// One block a token and value head: the output's norm, its weights and the gate: SiLU of z, or with SIG (Qwen4's
+// qwen4exp) its sigmoid.
+template <bool SIG = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                const float* __restrict__ o_norm, int dim, float norm_eps) {
     __shared__ float part[8];
@@ -2519,7 +2521,7 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
+    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (SIG ? sigmoid(gate) : gate * sigmoid(gate));
 }
 
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
@@ -4128,14 +4130,14 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
     return true;
 }
 #endif
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+              float* snap, size_t stride, unsigned snaps, bool sigmoid_gate) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
@@ -4155,7 +4157,8 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    if (sigmoid_gate) gdn_out_kernel<true><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    else gdn_out_kernel<false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
@@ -4180,7 +4183,7 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
                                                                  k_heads, rows);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     gdn_block_out_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, s, w, out, dim, n_head, k_heads, rows);
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
 
 void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream) {

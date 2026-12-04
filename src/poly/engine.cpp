@@ -9,6 +9,7 @@
 #include "kolibri1.hpp"
 #include "igpu.hpp"
 #include "inkling2.hpp"
+#include "qwen4.hpp"
 #include "lfm2moe.hpp"
 #include "flint.hpp"
 #include "mmq.hpp"
@@ -1667,8 +1668,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
-        name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, kolibri1, flint, lfm2moe and inkling2 models; "
+        name != "inkling2" && name != "qwen4exp")
+        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe and inkling2 "
+                                 "models; "
                                  "this is a '" + name + "' model");
     if ((o.kv_format == KvFmt::kK8V4 || o.kv_format == KvFmt::kK4V4) && name != "inkling2")
         throw std::runtime_error("--kv k8v4 and --kv k4v4 are supported for inkling2 models; this is a '" + name +
@@ -1680,8 +1682,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
                                  "--kv q8_0 (this is a '" + name + "' model)");
     // moe() weighs the picks with reweight(): a softmax of their scores (qwen35moe's router) or the architecture's own
     // (inkling2: sigmoid, normalized)
-    if (o.cache_bias > 0.f && !qwen35 && name != "inkling2")
-        throw std::runtime_error("--cache-bias is supported for qwen35moe and inkling2 models; this is a '" + name +
+    if (o.cache_bias > 0.f && !qwen35 && name != "inkling2" && name != "qwen4exp")
+        throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and inkling2 models; this is a '" + name +
                                  "' model");
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
@@ -1692,6 +1694,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
         if (name == "inkling2") return std::make_unique<Inkling2>();
+        if (name == "qwen4exp") return std::make_unique<Qwen4>();
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
@@ -2801,7 +2804,7 @@ void Engine::load(const Options& o) {
             if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
                 for (const char* other : a->other)
                     if (other && !norm) norm = gg_->find(other);
-            out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+            if (out_norm() || norm) out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
             if (output_in_vram()) {

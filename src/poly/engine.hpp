@@ -508,6 +508,9 @@ protected:
     /// Whether load() puts the output matrix in VRAM (output_); false: the architecture keeps it where it wants, and
     /// output_ only names its type and shape.
     virtual bool output_in_vram() const { return true; }
+    /// Whether the model has an output norm (output_norm.weight) for load() to upload as out_norm_; false: the
+    /// architecture's output_rows() norms by other means (Qwen4: its output hyper-connection mixer).
+    virtual bool out_norm() const { return true; }
     /// What a token's embedding is multiplied by on its way in.
     virtual float embed_scale() const { return 1.f; }
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
