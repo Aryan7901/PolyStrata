@@ -47,16 +47,20 @@ void q4_idx_store(const float* key, uint16_t* ring, int ring_rows, int dim, int6
                   int rows, void* stream);
 /// For each position of the call that ends a block of kpool: the block's key, the mean of its kpool raw keys,
 /// RMS-normed with w, turned by the block's first position (NeoX pairs on the first n_rot values) and rounded to
-/// fp16, into pool[block].
+/// fp16, into pool[block] (pool[block % pool_ring] when pool_ring > 0: the keys of a ring of blocks).
 void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const float* w, int dim, int kpool, int n_rot,
-                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream);
+                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream,
+                 int pool_ring = 0);
 /// score[t][b] = scale * sum_h relu(q[t][h] . pool[b]) for the blocks b complete at token t ((pos + t + 1) / kpool of
 /// them); a token's scores start score_stride apart.  q: n_head * dim a token, dim 128.
 /// With `at` (a recorded launch) the first token's position is what the card holds there, and the launch covers
-/// max_pools blocks.
+/// max_pools blocks.  base, pool_ring: score[t][b] is block base + b's, whose key is pool[(base + b) % pool_ring] (a
+/// ring of keys; pos is then the token's position less base * kpool).
 void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_stride, int dim, int n_head,
                   int kpool, float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr,
-                  int max_pools = 0);
+                  int max_pools = 0, int64_t base = 0, int pool_ring = 0);
+/// sel[i] = (sel[i] + add) % ring for i < n: a selection of cells counted from a later block, as the rows of a ring.
+void q4_sel_ring(int32_t* sel, int n, int64_t add, int ring, void* stream);
 /// Attention of `rows` tokens over the cache rows each one picked: token t's list is sel[t * sel_stride ...], n_top *
 /// kpool rows and then the (pos + t + 1) % kpool rows of its own incomplete block.  The caches are fp16 (kc, vc) or
 /// q8_0 (kq, vq codes not null), kv_heads * dim values a row; any row may be read.  part: scratch of rows * n_head *

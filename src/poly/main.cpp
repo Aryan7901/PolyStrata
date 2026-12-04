@@ -1402,6 +1402,9 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
                  st.route_wait_ms / (double) std::max<int64_t>(st.tokens, 1), (long long) st.swapped_experts,
                  (long long) st.tail_experts, (long long) r.guessed_right, (long long) r.guessed,
                  (long long) st.igpu_experts);
+    std::fprintf(stderr, "experts in VRAM at the end: %d of %d (%.2f GiB), %lld MiB of VRAM free\n",
+                 ss.engine.cached_experts(), ss.engine.total_experts(), ss.engine.cached_gib(),
+                 (long long) ss.engine.vram_free_mib());
     if (!ss.engine.drafts_blocks() && r.rounds > 0) {   // the draft block and the repeats: windows and guesses
         std::string by, gs;
         for (int t = 1; t <= strata::spec::DraftPolicy::kMaxT; ++t)

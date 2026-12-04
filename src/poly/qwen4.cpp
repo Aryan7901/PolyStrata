@@ -29,6 +29,7 @@ constexpr size_t kIdxScoreBytes = size_t(32) << 20;   // the indexer's scores of
 constexpr int kSplits = 16;                        // the splits of a few tokens' picked rows (q4_sel_attend)
 constexpr int kSplitTokens = 8;                    // up to this many tokens a call take them
 constexpr int kHeadTop = 256;                      // the output's shortlist: a row's best tokens by the Q4_0 copy
+constexpr int kRingSlack = 4096;                   // the draft block's ring: rows beyond its window (alloc_caches())
 
 // rows [first, first + count) of a matrix in VRAM, as a matrix of its own
 Dev rows_of(const Dev& d, int first, int count) {
@@ -263,7 +264,21 @@ void Qwen4::alloc_caches() {
     const size_t ring_n = (size_t) ring_ * idx_dim_;
     uint16_t* ring = (uint16_t*) seq_alloc(std::max<size_t>(1, (size_t) n_attn_ * ring_n) * sizeof(uint16_t),
                                            "the indexer's ring");
+    dense_last_ = idx_top_k_ + kpool_ - 2;
+    // Q4_DENSE=1 (a check): every token attends to every row, as if the indexer picked them all
+    if (const char* v = std::getenv("Q4_DENSE"); v && std::atoi(v) == 1) dense_last_ = opt_.max_context;
     const size_t row = (size_t) n_kv_ * head_dim_;
+    // The draft block's attention within its last mtp_window_ rows (Q4_MTP_WINDOW, a multiple of kpool from
+    // idx_top_k up; 0: all of them, as llama.cpp's MTP context keeps): its caches are then a ring of that many rows
+    // and kRingSlack more, so that a rewind of up to kRingSlack positions finds the rows before it, instead of a row
+    // a position of the whole context.  A guess is checked by the model, so the window changes the guesses only.
+    mtp_window_ = 0;
+    if (const char* v = std::getenv("Q4_MTP_WINDOW"); v && draft_ && dense_last_ < opt_.max_context)
+        mtp_window_ = std::max(0, std::atoi(v));
+    if (mtp_window_ > 0) {
+        mtp_window_ = std::max(mtp_window_ / kpool_ * kpool_, idx_top_k_);
+        if ((int64_t) mtp_window_ + kRingSlack >= opt_.max_context) mtp_window_ = 0;
+    }
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
@@ -279,22 +294,28 @@ void Qwen4::alloc_caches() {
             }
             continue;
         }
+        B.kv_ring = il == n_layer_ && mtp_window_ > 0 ? mtp_window_ + kRingSlack : 0;
+        const size_t R = (size_t) B.kv_ring;
+        // a cache of a row a position, or the ring's rows
+        const auto cache = [&](size_t bytes, int per) {
+            return R ? seq_alloc(R / (size_t) per * bytes, "the draft block's ring") : kv_alloc(bytes, per);
+        };
         if (q8()) {
-            B.k_codes = (int8_t*) kv_alloc(row, 1);
-            B.k_scales = (uint16_t*) kv_alloc(row / 32 * sizeof(uint16_t), 1);
-            B.v_codes = (int8_t*) kv_alloc(row, 1);
-            B.v_scales = (uint16_t*) kv_alloc(row / 32 * sizeof(uint16_t), 1);
+            B.k_codes = (int8_t*) cache(row, 1);
+            B.k_scales = (uint16_t*) cache(row / 32 * sizeof(uint16_t), 1);
+            B.v_codes = (int8_t*) cache(row, 1);
+            B.v_scales = (uint16_t*) cache(row / 32 * sizeof(uint16_t), 1);
         } else {
-            B.keys = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
-            B.vals = (uint16_t*) kv_alloc(row * sizeof(uint16_t), 1);
+            B.keys = (uint16_t*) cache(row * sizeof(uint16_t), 1);
+            B.vals = (uint16_t*) cache(row * sizeof(uint16_t), 1);
         }
-        B.pool = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), kpool_);
+        B.pool = (uint16_t*) cache((size_t) idx_dim_ * sizeof(uint16_t), kpool_);
         B.ring = ring;
         ring += ring_n;
     }
-    dense_last_ = idx_top_k_ + kpool_ - 2;
-    // Q4_DENSE=1 (a check): every token attends to every row, as if the indexer picked them all
-    if (const char* v = std::getenv("Q4_DENSE"); v && std::atoi(v) == 1) dense_last_ = opt_.max_context;
+    if (mtp_window_ > 0)
+        std::fprintf(stderr, "strata-poly: qwen4exp: MTP attention window %d, ring %d rows\n",
+                     mtp_window_, mtp_window_ + kRingSlack);
     const size_t att_ctx = (size_t) std::min(opt_.max_context, dense_last_ + 1);
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * att_ctx), 1, (size_t) rows_);
     score_stride_ = opt_.max_context / kpool_ + 1;
@@ -572,6 +593,25 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
                    nullptr, nullptr, sections_, at ? at + 1 : nullptr);
     lin(B.wv, xn_, v_, n, xq_);
     const int w = n_kv_ * head_dim_;
+    if (B.kv_ring) {   // the draft block's ring: up to two runs of rows
+        if (at) throw std::logic_error("qwen4exp: the draft block's ring is not recorded");
+        const int64_t R = B.kv_ring;
+        for (int done = 0, c; done < n; done += c) {
+            const int64_t row = (pos + done) % R;
+            c = (int) std::min<int64_t>(n - done, R - row);
+            const float* kx = k_ + (size_t) done * w;
+            const float* vx = v_ + (size_t) done * w;
+            if (q8()) {
+                store_q8(kx, B.k_codes, B.k_scales, w, row, c, st_);
+                store_q8(vx, B.v_codes, B.v_scales, w, row, c, st_);
+            } else {
+                store_f16(kx, B.keys, w, row, c, st_);
+                store_f16(vx, B.vals, w, row, c, st_);
+            }
+        }
+        ring_top_ = pos + n;
+        return;
+    }
     if (q8() && at) {
         store_q8_at(k_, B.k_codes, B.k_scales, w, at, n, 0, st_);
         store_q8_at(v_, B.v_codes, B.v_scales, w, at, n, 0, st_);
@@ -592,7 +632,7 @@ void Qwen4::qsa_store(Block& B, int64_t pos, int n, const long long* at) {
     lin(B.ik, xn_, ikr_, n);
     q4_idx_store(ikr_, B.ring, ring_, idx_dim_, pos, at, n, st_);
     q4_idx_pool(B.ring, ring_, B.pool, fp(B.ik_norm), idx_dim_, kpool_, n_rot_, theta_scale_, rms_eps_, pos, at, n,
-                st_);
+                st_, B.kv_ring / kpool_);
 }
 
 // Of n tokens from position pos, how many attend to every row (dense_last_ and before).
@@ -638,7 +678,18 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
                    st_, nullptr, nullptr, sections_, a0 ? a0 + 1 : nullptr);
     const float iscale = 1.f / std::sqrt((float) idx_dim_);
     if (a0 && n > score_rows_) throw std::logic_error("qwen4exp: a recorded call has more tokens than the scores hold");
-    for (int t = 0, c; t < n; t += c) {
+    if (B.kv_ring) {
+        // the draft block's ring: a guess (one token) picks among the blocks of its window, counted from the first
+        // of them (base), as a token at position p0 - base * kpool would among all; then the picks' rows of the ring
+        if (n != 1 || a0) throw std::logic_error("qwen4exp: the draft block's ring takes one token at a time");
+        const int64_t nb = (p0 + 1) / kpool_, base = std::max<int64_t>(0, nb - mtp_window_ / kpool_);
+        const int64_t pv = p0 - base * kpool_;
+        q4_idx_score(iq_, B.pool, iscore_, score_stride_, idx_dim_, idx_heads_, kpool_, iscale, pv, 1, st_, nullptr, 0,
+                     base, B.kv_ring / kpool_);
+        idx_select(iscore_, score_stride_, sel_, sel_stride_, n_top, kpool_, pv, 1, st_);
+        q4_sel_ring(sel_, n_top * kpool_ + (int) ((p0 + 1) % kpool_), base * kpool_, B.kv_ring, st_);
+    }
+    for (int t = 0, c; t < n && !B.kv_ring; t += c) {
         c = std::min(score_rows_, n - t);
         q4_idx_score(iq_ + (size_t) t * iw, B.pool, iscore_, score_stride_, idx_dim_, idx_heads_, kpool_, iscale, p0 + t,
                      c, st_, a0, a0 ? room(n) / kpool_ + 1 : 0);
@@ -986,6 +1037,20 @@ struct Side {
     uint8_t* p;
     size_t row;
 };
+// f(p, row, count) for the runs of positions [lo, hi) whose rows are consecutive: one run when ring is 0 (a row a
+// position), else the runs of rows p % ring.
+template <class F>
+void each_run(int64_t lo, int64_t hi, int64_t ring, F f) {
+    if (ring <= 0) {
+        if (hi > lo) f(lo, lo, hi - lo);
+        return;
+    }
+    for (int64_t p = lo, c; p < hi; p += c) {
+        const int64_t row = p % ring;
+        c = std::min(hi - p, ring - row);
+        f(p, row, c);
+    }
+}
 }  // namespace
 
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
@@ -1001,15 +1066,25 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
                            {(uint8_t*) B.v_scales, srow}};
         else sides = {{(uint8_t*) B.keys, 2 * crow}, {(uint8_t*) B.vals, 2 * crow}};
+        // the draft block's ring holds the last kv_ring positions written: the rows before them are saved as zeros
+        const int64_t R = B.kv_ring, P = R / kpool_;
+        const int64_t lo = R ? std::max(first, ring_top_ - R) : first, hi = R ? std::min(first + n, ring_top_) : first + n;
         for (const Side& s : sides) {
-            ck(cudaMemcpy(dst, s.p + (size_t) first * s.row, (size_t) n * s.row, cudaMemcpyDeviceToHost), "save rows");
+            if (lo > first || hi < first + n) std::memset(dst, 0, (size_t) n * s.row);
+            each_run(lo, hi, R, [&](int64_t p, int64_t row, int64_t c) {
+                ck(cudaMemcpy(dst + (size_t) (p - first) * s.row, s.p + (size_t) row * s.row, (size_t) c * s.row,
+                              cudaMemcpyDeviceToHost),
+                   "save rows");
+            });
             dst += (size_t) n * s.row;
         }
         std::memset(dst, 0, (size_t) n * key);
-        if (p1 > p0)
-            ck(cudaMemcpy2D(dst + (size_t) (p0 * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
-                            B.pool + (size_t) p0 * idx_dim_, key, key, (size_t) (p1 - p0), cudaMemcpyDeviceToHost),
+        const int64_t bl = R ? std::max(p0, ring_top_ / kpool_ - P) : p0, bh = R ? std::min(p1, ring_top_ / kpool_) : p1;
+        each_run(bl, bh, P, [&](int64_t b, int64_t slot, int64_t c) {
+            ck(cudaMemcpy2D(dst + (size_t) (b * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
+                            B.pool + (size_t) slot * idx_dim_, key, key, (size_t) c, cudaMemcpyDeviceToHost),
                "save rows");
+        });
         dst += (size_t) n * key;
     }
 }
@@ -1021,7 +1096,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     const size_t crow = (size_t) n_kv_ * head_dim_, srow = crow / 32 * sizeof(uint16_t);
     const size_t key = (size_t) idx_dim_ * sizeof(uint16_t);
-    const size_t skip = (size_t) (first - from), all = (size_t) count;
+    const size_t all = (size_t) count;
     const int64_t p0 = first / kpool_, p1 = (first + n) / kpool_;
     for (const Block& B : blocks_) {
         if (!B.pool || n == 0) continue;
@@ -1029,16 +1104,24 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
                            {(uint8_t*) B.v_scales, srow}};
         else sides = {{(uint8_t*) B.keys, 2 * crow}, {(uint8_t*) B.vals, 2 * crow}};
+        // the draft block's ring takes the last kv_ring of the rows
+        const int64_t R = B.kv_ring, P = R / kpool_;
+        const int64_t lo = R ? std::max(first, first + n - R) : first;
         for (const Side& s : sides) {
-            ck(cudaMemcpy(s.p + (size_t) first * s.row, src + skip * s.row, (size_t) n * s.row, cudaMemcpyHostToDevice),
-               "load rows");
+            each_run(lo, first + n, R, [&](int64_t p, int64_t row, int64_t c) {
+                ck(cudaMemcpy(s.p + (size_t) row * s.row, src + (size_t) (p - from) * s.row, (size_t) c * s.row,
+                              cudaMemcpyHostToDevice),
+                   "load rows");
+            });
             src += all * s.row;
         }
-        if (p1 > p0)
-            ck(cudaMemcpy2D(B.pool + (size_t) p0 * idx_dim_, key, src + (size_t) (p0 * kpool_ + kpool_ - 1 - from) * key,
-                            kpool_ * key, key, (size_t) (p1 - p0), cudaMemcpyHostToDevice),
+        each_run(R ? std::max(p0, p1 - P) : p0, p1, P, [&](int64_t b, int64_t slot, int64_t c) {
+            ck(cudaMemcpy2D(B.pool + (size_t) slot * idx_dim_, key, src + (size_t) (b * kpool_ + kpool_ - 1 - from) * key,
+                            kpool_ * key, key, (size_t) c, cudaMemcpyHostToDevice),
                "load rows");
+        });
         src += all * key;
+        if (R) ring_top_ = first + n;
     }
 }
 

@@ -91,6 +91,8 @@ private:
         Dev iq, ik, iq_norm, ik_norm;
         uint16_t* pool = nullptr;   ///< a block's key a kpool rows, fp16
         uint16_t* ring = nullptr;   ///< the latest ring_ rows' raw keys, fp16
+        int kv_ring = 0;            ///< the draft block's: its caches hold the rows of the last kv_ring positions,
+                                    ///< position p in row p % kv_ring, and pool block b's key in b % (kv_ring / kpool)
         // the n-gram embedding
         Dev ple_key, ple_value, ple_nk, ple_nq, ple_nc, ple_conv;
         float* hist = nullptr;   ///< the convolution's last (taps - 1) * dil inputs, hc * n_embd each
@@ -134,6 +136,8 @@ private:
     int score_rows_ = 0;     ///< the tokens whose scores iscore_ holds at once
     int sel_stride_ = 0;
     int dense_last_ = 0;     ///< the last position whose QSA attention is plain causal attention
+    int mtp_window_ = 0;     ///< Q4_MTP_WINDOW: the draft block attends within its last this many rows (0: all)
+    int64_t ring_top_ = 0;   ///< the draft block's ring: the positions written last end here (save_card_rows())
     int chunk_ = 1;          ///< tokens attend() takes at a time
     // PLE
     int ple_layer_ = -1, ngram_ = 0, per_gram_ = 0, ple_heads_ = 0, ple_dim_ = 0, ple_taps_ = 0;
