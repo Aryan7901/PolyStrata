@@ -128,10 +128,10 @@ void Qwen4::load_geometry() {
             ple_voc_[(size_t) h] = voc->items[(size_t) h].u;
             need(ple_voc_[(size_t) h] > 0, "a PLE head has no rows");
         }
-        // --ple: the table of another file (Unsloth's Q8_0 engram file), in place of the model's own
-        if (!opt_.ple_table.empty()) ple_file_ = std::make_unique<Shards>(opt_.ple_table);
-        const Shards& tf = ple_file_ ? *ple_file_ : *gg_;
-        const TensorInfo* t = tf.find("per_layer_token_embd.weight");
+        // The override is a single GGUF, which can carry split metadata from a numbered model shard.
+        if (!opt_.ple_table.empty()) ple_file_ = std::make_unique<GgufFile>(opt_.ple_table);
+        const TensorInfo* t = ple_file_ ? ple_file_->find("per_layer_token_embd.weight")
+                                        : gg_->find("per_layer_token_embd.weight");
         if (ple_file_ && !t) throw std::runtime_error(opt_.ple_table + " has no per_layer_token_embd.weight");
         need(t && t->shape.size() == 2 && (int64_t) t->shape[0] == ple_dim_, "no per_layer_token_embd.weight");
         const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) t->type);
@@ -139,10 +139,17 @@ void Qwen4::load_geometry() {
         ple_type_ = t->type;
         ple_rows_ = t->shape[1];
         ple_row_ = ggml_row_size((ggml_type) t->type, ple_dim_);
-        ple_tab_ = ple_file_ ? ple_file_->data(*t) : home(*t).data(*t);
-        if (ple_file_)
+        if (ple_file_) {
+            const uint64_t start = ple_file_->data_start(), size = ple_file_->file_size();
+            if (start > size || t->offset > size - start || ple_rows_ > (size - start - t->offset) / ple_row_)
+                throw std::runtime_error(opt_.ple_table + ": per_layer_token_embd.weight does not fit its file");
+            ple_offset_ = start + t->offset;
+            ple_tab_ = ple_file_->tensor_data(*t);
             std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table from %s (%s, %llu rows)\n",
                          opt_.ple_table.c_str(), ggml_type_name((ggml_type) t->type), (unsigned long long) ple_rows_);
+        } else {
+            ple_tab_ = home(*t).data(*t);
+        }
         for (int h = 0; h < ple_heads_; ++h)
             need(ple_off_[(size_t) h] + ple_voc_[(size_t) h] <= ple_rows_, "a PLE head is past the table's end");
     }
@@ -439,27 +446,32 @@ void Qwen4::after_load() {
         std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table is read through the mapping (Q4_PLE_IO=mmap)\n");
         return;
     }
-    const Shards& tf = ple_file_ ? *ple_file_ : *gg_;
-    const auto views = tf.views();
-    const auto& paths = tf.paths();
-    size_t f = views.size();
-    for (size_t i = 0; i < views.size(); ++i)
-        if (views[i].first && ple_tab_ >= views[i].first && ple_tab_ < views[i].first + views[i].second) f = i;
-    if (f == views.size()) {
-        std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table's file is not found; read through the mapping\n");
-        return;
+    const std::string* path = &opt_.ple_table;
+    uint64_t offset = ple_offset_;
+    if (!ple_file_) {
+        const auto [file, start] = gg_->place(ple_tab_);
+        if (file < 0) {
+            std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table's file is not found; read through the mapping\n");
+            return;
+        }
+        path = &gg_->paths()[(size_t) file];
+        offset = start;
     }
     uint64_t cache_rows = uint64_t(4) << 20;
     if (const char* v = std::getenv("Q4_PLE_CACHE_ROWS")) cache_rows = std::strtoull(v, nullptr, 10);
     auto rd = std::make_unique<strata::ngram::PleReader>();
     std::string err;
-    if (!rd->open(paths[f], (uint64_t) (ple_tab_ - views[f].first), ple_rows_, 256, cache_rows, err, true,
+    if (!rd->open(*path, offset, ple_rows_, 256, cache_rows, err, true,
                   (uint32_t) ple_row_)) {
         std::fprintf(stderr, "strata-poly: qwen4exp: %s; the n-gram table is read through the mapping\n", err.c_str());
         return;
     }
     rd->set_keepalive(3.0, 2.0);
     ple_io_ = std::move(rd);
+    if (ple_file_) {
+        ple_file_.reset();
+        ple_tab_ = nullptr;
+    }
     for (PleRead& r : ple_reads_) {
         r.rows.resize((size_t) rows_ * ple_heads_);
         r.raw.resize((size_t) rows_ * ple_heads_ * ple_row_);

@@ -14,6 +14,10 @@
 #include <memory>
 #include <vector>
 
+namespace strata {
+class GgufFile;
+}
+
 namespace strata::ngram {
 class PleReader;
 }
@@ -146,6 +150,7 @@ private:
     size_t ple_row_ = 0;                 ///< a row's bytes
     uint32_t ple_type_ = 0;
     uint64_t ple_rows_ = 0;
+    uint64_t ple_offset_ = 0;           ///< the external table's byte offset in its GGUF
     std::vector<int32_t> toks_;          ///< the bound sequence's tokens by position (PLE reads the ones before)
     std::vector<int32_t> ple_idx_;       ///< a call's table rows
     // The output's shortlist (Inkling 2's; Q4_HEAD=0 turns it off): a Q4_0 copy of the output matrix scores every
@@ -163,7 +168,7 @@ private:
     // The table is read with O_DIRECT into a row cache of its own (PleReader), never through the mapping, whose
     // pages would push the CPU's experts out of the page cache.  Q4_PLE_IO=mmap: the mapping, as before.
     std::unique_ptr<strata::ngram::PleReader> ple_io_;
-    std::unique_ptr<Shards> ple_file_;   ///< --ple: the file the table comes from in place of the model's
+    std::unique_ptr<GgufFile> ple_file_; ///< --ple: the file the table comes from in place of the model's
     struct PleRead {                     ///< a call's rows on their way: the call, its ticket and its raw rows
         int64_t pos = -1;
         int n = 0;
