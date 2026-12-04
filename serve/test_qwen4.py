@@ -63,6 +63,38 @@ class Qwen4Parser(unittest.TestCase):
         self.assertEqual(out.get("reasoning"), "17*23 = 391.")
         self.assertEqual(out.get("content"), "391")
 
+    TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {
+        "type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}}}}]
+    INVOKE = ('<tool_call>\n<function_calls>\n<invoke name="read_file">\n<parameter name="path">src/main.rs'
+              '</parameter>\n<parameter name="limit">40</parameter>\n</invoke>\n</function_calls>\n')
+
+    def calls(self, text, **kw):
+        p = OutputParser(thinking=True, compact_think=True, tools=self.TOOLS, **kw)
+        evs = p.feed(text) + p.finish()
+        return ([e.call for e in evs if e.kind == "tool_call"],
+                "".join(e.text or "" for e in evs if e.kind == "content"))
+
+    def test_invoke_dialect_is_a_call(self):
+        # Qwen4 at temperature 1 sometimes writes <function_calls><invoke ...> instead of <function=...>
+        for tail in ("</tool_call>", ""):           # with and without its </tool_call>
+            for kw in ({}, {"stream_tools": True}, {"recover": True}):
+                calls, content = self.calls("ok.</think>" + self.INVOKE + tail, **kw)
+                self.assertEqual(len(calls), 1, (tail, kw))
+                self.assertEqual(calls[0].name, "read_file")
+                self.assertEqual(calls[0].arguments, {"path": "src/main.rs", "limit": 40})
+                self.assertEqual(content.strip(), "")
+
+    def test_invoke_dialect_several_calls(self):
+        two = self.INVOKE.replace("</invoke>\n", '</invoke>\n<invoke name="read_file">\n<parameter name="path">b'
+                                  '</parameter>\n</invoke>\n')
+        calls, _ = self.calls("x</think>" + two + "</tool_call>")
+        self.assertEqual([c.arguments["path"] for c in calls], ["src/main.rs", "b"])
+
+    def test_template_form_unchanged(self):
+        calls, _ = self.calls("x</think><tool_call>\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n"
+                              "</function>\n</tool_call>")
+        self.assertEqual(calls[0].arguments, {"path": "a.rs"})
+
     def test_close_is_compact(self):
         self.assertEqual(closed_with(REASONING_CLOSE, "</think>", compact=True), "</think>")
         self.assertTrue(closed_with(REASONING_WRAP_UP, "</think>", compact=True).endswith("answer.</think>"))

@@ -936,6 +936,25 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     return ToolCall(name=name, arguments=args)
 
 
+INVOKE_RE = re.compile(r'<invoke\s+name\s*=\s*"([^"]+)"\s*>(.*?)</invoke>', re.S)
+NAMED_PARAM_RE = re.compile(r'<parameter\s+name\s*=\s*"([^"]+)"\s*>')
+INVOKE_OPENERS = ("<function_calls>", "<invoke ")
+
+
+def invoke_calls(body: str) -> list[str] | None:
+    """Qwen4 at temperature 1 now and then (about 1 call in 30) writes its call in another dialect,
+    `<function_calls><invoke name="N"><parameter name="P">V</parameter></invoke></function_calls>`, inside its
+    `<tool_call>`.  The bodies of those calls in the template's form (`<function=N><parameter=P>V</parameter>
+    </function>`), or None when `body` is not that dialect or holds no whole `<invoke>`."""
+    s = body.strip()
+    if not s.startswith(("<function_calls>", "<invoke")):
+        return None
+    out = [f"<function={m.group(1).strip()}>"
+           + NAMED_PARAM_RE.sub(lambda p: f"<parameter={p.group(1).strip()}>", m.group(2)).rstrip()
+           + "\n</function>" for m in INVOKE_RE.finditer(s)]
+    return out or None
+
+
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"
 ARG_VALUE, ARG_VALUE_END = "<arg_value>", "</arg_value>"
 
@@ -1799,11 +1818,14 @@ class OutputParser:
                     continue
                 if kind == "wait":
                     after = ""
-                if after and not after.startswith(FUNC_START) and not FUNC_START.startswith(after):
+                # the <invoke> dialect (invoke_calls) opens a call too
+                opens = after.startswith((FUNC_START,) + INVOKE_OPENERS)
+                maybe = any(o.startswith(after) for o in (FUNC_START,) + INVOKE_OPENERS)
+                if after and not opens and not maybe:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
-                if not after.startswith(FUNC_START):
+                if not opens:
                     j = i
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
@@ -1912,6 +1934,9 @@ class OutputParser:
             if rest and not CALL_END.startswith(rest):
                 out.append(Event("content", self._track(rest)))
             return out
+        if self.state == "call" and not self.bare and self.scall is None and invoke_calls(self.buf):
+            body, self.buf = self.buf, ""       # the <invoke> dialect, its </tool_call> never written
+            return out + self._finish_call(body)
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
@@ -1932,6 +1957,12 @@ class OutputParser:
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
+        alt = invoke_calls(body)
+        if alt is not None:                 # the <invoke> dialect: each of its calls as the template's form
+            events: list[Event] = []
+            for b in alt:
+                events += self._finish_call(b)
+            return events
         name = body.strip()[len(FUNC_START):].split(">", 1)[0].strip()
         bare, self.bare = self.bare, False
         try:
