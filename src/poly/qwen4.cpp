@@ -28,6 +28,7 @@ constexpr size_t kQ8WorkRows = 2048;               // a q8 prompt batch's dequan
 constexpr size_t kIdxScoreBytes = size_t(32) << 20;   // the indexer's scores of a prompt batch's tokens at once
 constexpr int kSplits = 16;                        // the splits of a few tokens' picked rows (q4_sel_attend)
 constexpr int kSplitTokens = 8;                    // up to this many tokens a call take them
+constexpr int kHeadTop = 256;                      // the output's shortlist: a row's best tokens by the Q4_0 copy
 
 // rows [first, first + count) of a matrix in VRAM, as a matrix of its own
 Dev rows_of(const Dev& d, int first, int count) {
@@ -151,6 +152,23 @@ void Qwen4::load_layer(int il) {
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
     auto has = [&](const char* n) { return tensor(il, n) != nullptr; };
     const int hcw = hc_ * n_embd_;
+    if (il == 0) {   // the output's shortlist: decided before load() uploads the output matrix (output_in_vram())
+        const char* hs = std::getenv("Q4_HEAD");
+        const TensorInfo* head = gg_->find("output.weight");
+        head_short_ = !(hs && std::atoi(hs) == 0) && head && ink_rescore_supported((int) head->type) &&
+                      (head->type != GGML_TYPE_Q6_K || n_embd_ % 256 == 0);
+        if (head_short_) {
+            out_q4_ = upload(head, "output.weight", n_embd_, n_vocab_, kGuessMat);
+            if (dense_ && !head_host_) {   // the Q8_0 matrix in pinned host memory, once: the bus reads its rows
+                const size_t bytes = home(*head).payload(*head);
+                ck(cudaHostAlloc(&head_host_, bytes, cudaHostAllocMapped), "the output matrix in host memory");
+                std::memcpy(head_host_, home(*head).data(*head), bytes);
+                void* dev = nullptr;
+                ck(cudaHostGetDevicePointer(&dev, head_host_, 0), "the output matrix's card address");
+                head_dev_ = dev;
+            }
+        }
+    }
     auto mixer = [&](const char* norm, const char* down, const char* up, bool inject) {
         Hc h;
         h.norm = f32(norm, hcw);
@@ -344,6 +362,15 @@ void Qwen4::assign_scratch() {
     ikr_ = fbuf(n * idx_dim_);
     iscore_ = fbuf((size_t) score_rows_ * score_stride_);
     part_ = fbuf(q4_sel_part_floats(kSplitTokens, n_head_, kSplits, head_dim_));
+    if (head_short_ && !head_ids_ && scratch_) {
+        const size_t r = (size_t) std::max(opt_.window, 8);
+        head_ids_ = (int*) dmalloc(r * kHeadTop * sizeof(int), "the output's shortlist");
+        head_count_ = (int*) dmalloc(r * sizeof(int), "the output's shortlist");
+        const std::vector<int> top(r, kHeadTop);   // every row rescores kHeadTop tokens
+        ck(cudaMemcpy(head_count_, top.data(), r * sizeof(int), cudaMemcpyHostToDevice), "the output's shortlist");
+        if (const char* hc = std::getenv("Q4_HEAD_CHECK"); hc && std::atoi(hc) == 1)
+            head_exact_ = (float*) dmalloc(r * (size_t) n_vocab_ * sizeof(float), "head check");
+    }
     emb_ = fbuf(n * std::max(1, ple_heads_ * ple_dim_));
 }
 
@@ -362,7 +389,9 @@ void Qwen4::hc_mix(const Hc& h, const float* r, float* out, float* inject, int n
 int32_t Qwen4::ple_token(int64_t row) const { return toks_[(size_t) row]; }
 
 Qwen4::Qwen4() = default;
-Qwen4::~Qwen4() = default;
+Qwen4::~Qwen4() {
+    if (head_host_) cudaFreeHost(head_host_);
+}
 
 // The n-gram table through O_DIRECT reads into a row cache (PleReader) unless Q4_PLE_IO=mmap.  Its 72-byte rows lie
 // on random pages: read through the mapping, a session's pages took 0.4-4 GB of page cache (the CPU's experts' room)
@@ -663,6 +692,66 @@ void Qwen4::output_rows(int first, int rows, float* h) {
     hc_mix(out_hc_, r_ + (size_t) first * hc_ * n_embd_, h, nullptr, rows);
 }
 
+// A few tokens' logits: every token from the Q4_0 copy, then the shortlist's again from the Q8_0 matrix.  A prompt
+// batch's rows (more than a window) keep the Q4_0 scores (only step() asks for those).
+void Qwen4::output_logits(const float* h, float* logits, int rows) {
+    if (!head_short_) return lin(output_, h, logits, rows);
+    lin(out_q4_, h, logits, rows);
+    if (rows > std::max(opt_.window, 8)) return;
+    // a row's kHeadTop best by the approximation (the indexer's radix select, blocks of one token, the lower id first
+    // among equals), then their logits from the Q8_0 matrix.  Inkling's margin list overflowed its cap on 20% of
+    // Qwen4's rows (flat distributions), and a cut list can drop the best token.
+    for (int r = 0; r < rows; ++r)
+        idx_select(logits + (size_t) r * n_vocab_, n_vocab_, head_ids_ + (size_t) r * kHeadTop, kHeadTop, kHeadTop, 1,
+                   n_vocab_ - 1, 1, st_);
+    ink_rescore((int) output_.type, head_dev_, h, n_embd_, head_ids_, head_count_, kHeadTop, logits, n_vocab_, rows,
+                st_);
+    if (head_exact_ && !recording_) head_check(logits, h, rows);
+}
+
+// Q4_HEAD_CHECK=1 (needs --no-graphs): the exact logits (the Q8_0 matrix through lin(), read from host memory) beside
+// the shortlist's: the mean KL divergence, how often the top token is the same, and how often fewer than 20 tokens
+// were rescored (top_k 20 then sees an approximate logit), printed every 64 tokens.
+void Qwen4::head_check(const float* got, const float* h, int rows) {
+    static double kl_sum = 0;
+    static long n = 0, same = 0, under20 = 0, over = 0;
+    Dev exact = out_q4_;
+    exact.p = const_cast<void*>(head_dev_);
+    exact.type = output_.type;
+    lin(exact, h, head_exact_, rows);
+    std::vector<float> a((size_t) rows * n_vocab_), b(a.size());
+    std::vector<int> cnt((size_t) rows);
+    ck(cudaMemcpyAsync(a.data(), head_exact_, a.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
+    ck(cudaMemcpyAsync(b.data(), got, b.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
+    ck(cudaMemcpyAsync(cnt.data(), head_count_, rows * sizeof(int), cudaMemcpyDeviceToHost, cs(st_)), "check");
+    ck(cudaStreamSynchronize(cs(st_)), "check");
+    for (int r = 0; r < rows; ++r) {
+        const float* x = a.data() + (size_t) r * n_vocab_;
+        const float* y = b.data() + (size_t) r * n_vocab_;
+        double mx = -1e30, my = -1e30;
+        int ax = 0, ay = 0;
+        for (int i = 0; i < n_vocab_; ++i) {
+            if (x[i] > mx) mx = x[i], ax = i;
+            if (y[i] > my) my = y[i], ay = i;
+        }
+        double zx = 0, zy = 0;
+        for (int i = 0; i < n_vocab_; ++i) zx += std::exp(x[i] - mx), zy += std::exp(y[i] - my);
+        double kl = 0;
+        for (int i = 0; i < n_vocab_; ++i) {
+            const double px = std::exp(x[i] - mx) / zx;
+            if (px > 0) kl += px * ((x[i] - mx - std::log(zx)) - (y[i] - my - std::log(zy)));
+        }
+        kl_sum += kl;
+        same += ax == ay;
+        under20 += cnt[(size_t) r] < 20;
+        over += cnt[(size_t) r] > kHeadTop;
+        ++n;
+    }
+    if (n % 64 == 0)
+        std::fprintf(stderr, "head check: %ld rows, mean KL %.2e, same top token %.2f%%, fewer than 20 rescored %ld, "
+                     "over cap %ld\n", n, kl_sum / n, 100.0 * same / n, under20, over);
+}
+
 // What ggml's MoE graph does for this model: a softmax over every expert's score, the n_used most likely, and
 // their weights made to sum to one.
 void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* probs) const {
@@ -809,7 +898,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     q4_hc_post(fo_, inj_f_, r_, n_embd_, hc_, 1, st_);
     ck(cudaMemcpyAsync(own, r_, hcw * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
     hc_mix(B.head, r_, xn_, nullptr, 1);
-    Dev head = output_;   // the matrix's first rows are the common tokens'
+    Dev head = head_short_ ? out_q4_ : output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     lin(head, xn_, logits_, 1);
     finish_logits(logits_, 1);
