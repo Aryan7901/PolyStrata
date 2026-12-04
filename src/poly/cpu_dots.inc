@@ -311,5 +311,69 @@ KT float k_dot1(const KBlock<kQ5>* w, const block_q8_K* y, int nb) {
     return k_total<kQ5>(a, m, sm);
 }
 
+// ---- Q6_K x Q8_K -------------------------------------------------------------------------------------------------
+// ggml's product (ggml_vec_dot_q6_K_q8_K) puts each 32 values' 6-bit codes (0..63; the -32 is left for the end)
+// together with masks and shifts, multiplies them with maddubs, the 16-value scales in with madd, adds, and takes
+// 32 times the scales times the activation's sums of 16 off.  Here the codes are put together the same way, one
+// vpdpbusd multiplies and sums each four and one vpdpwssd multiplies those sums by the scale and adds them in: a
+// sum of four fits 16 bits (63 * 128 * 4 < 2^15), and the scale goes in each lane's low 16 bits, sign-extended
+// there, with 0 in the high ones.  Lane k of 32 values takes their scale (32g + 4k) / 16 as ggml's madd does, so
+// every lane holds ggml's integer; the -32 is ggml's madd of the sums, and the float operations are ggml's in
+// ggml's order: the same bits as ggml's AVX2 product.
+
+// values 32G .. 32G + 31 of a super-block: their codes q (unsigned) against q8, times the scales of their two
+// 16-value halves (lanes 0-3 and 4-7 of sc, a scale a lane), into s
+template <int G>
+KT inline __m256i q6k_step(__m256i s, __m256i q, const int8_t* q8, __m256i sc) {
+    const __m256i y = _mm256_loadu_si256((const __m256i*) (q8 + 32 * G));
+    constexpr int a = (2 * G) % 8, b = (2 * G + 1) % 8;
+    const __m256i scg = _mm256_permutevar8x32_epi32(sc, _mm256_setr_epi32(a, a, a, a, b, b, b, b));
+    return DPWSSD(s, DPBUSD(_mm256_setzero_si256(), q, y), scg);
+}
+
+KT inline void q6k_block(const block_q6_K& x, const block_q8_K& y, __m256& acc) {
+    const __m256i m3 = _mm256_set1_epi8(3), m15 = _mm256_set1_epi8(15);
+    const float d = y.d * _cvtsh_ss(x.d);
+    const __m128i scales = _mm_loadu_si128((const __m128i*) x.scales);
+    const __m256i q8sclsub = _mm256_slli_epi32(
+        _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) y.bsums), _mm256_cvtepi8_epi16(scales)), 5);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    const __m256i sc_lo = _mm256_and_si256(_mm256_cvtepi8_epi32(scales), low16);                       // 0..7
+    const __m256i sc_hi = _mm256_and_si256(_mm256_cvtepi8_epi32(_mm_srli_si128(scales, 8)), low16);   // 8..15
+    __m256i s = _mm256_setzero_si256();
+    // values 0..127 (j = 0) and 128..255 (j = 1): ql[64j ..) and qh[32j ..), as ggml unpacks them
+    for (int j = 0; j < 2; ++j) {
+        const __m256i l1 = _mm256_loadu_si256((const __m256i*) (x.ql + 64 * j));
+        const __m256i l2 = _mm256_loadu_si256((const __m256i*) (x.ql + 64 * j + 32));
+        const __m256i h = _mm256_loadu_si256((const __m256i*) (x.qh + 32 * j));
+        const __m256i q0 = _mm256_or_si256(_mm256_and_si256(l1, m15), _mm256_slli_epi16(_mm256_and_si256(h, m3), 4));
+        const __m256i q1 = _mm256_or_si256(_mm256_and_si256(l2, m15),
+                                           _mm256_slli_epi16(_mm256_and_si256(h, _mm256_set1_epi8(12)), 2));
+        const __m256i q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m15),
+                                           _mm256_and_si256(h, _mm256_set1_epi8(48)));
+        const __m256i q3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l2, 4), m15),
+                                           _mm256_srli_epi16(_mm256_and_si256(h, _mm256_set1_epi8(-64)), 2));
+        if (j == 0) {
+            s = q6k_step<0>(s, q0, y.qs, sc_lo);
+            s = q6k_step<1>(s, q1, y.qs, sc_lo);
+            s = q6k_step<2>(s, q2, y.qs, sc_lo);
+            s = q6k_step<3>(s, q3, y.qs, sc_lo);
+        } else {
+            s = q6k_step<4>(s, q0, y.qs, sc_hi);
+            s = q6k_step<5>(s, q1, y.qs, sc_hi);
+            s = q6k_step<6>(s, q2, y.qs, sc_hi);
+            s = q6k_step<7>(s, q3, y.qs, sc_hi);
+        }
+    }
+    s = _mm256_sub_epi32(s, q8sclsub);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(s), acc);
+}
+
+KT float q6k_dot1(const block_q6_K* w, const block_q8_K* y, int nb) {
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) q6k_block(w[i], y[i], acc);
+    return hsum8(acc);
+}
+
 const Dots kDots = {STRATA_DOTS_NAME, fp4_dot2, fp4_dot1, iq4xs_dot2, iq4nl_dot1, q50_dot1,
-                    k_dot2<false>, k_dot2<true>, k_dot1<false>, k_dot1<true>};
+                    k_dot2<false>, k_dot2<true>, k_dot1<false>, k_dot1<true>, q6k_dot1};
