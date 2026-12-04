@@ -136,6 +136,7 @@ private:
     int sel_stride_ = 0;
     int dense_last_ = 0;     ///< the last position whose QSA attention is plain causal attention
     int chunk_ = 1;          ///< tokens attend() takes at a time
+    bool hc_fused_ = false;  ///< fuse the mixers' activation preparation and reductions
     // PLE
     int ple_layer_ = -1, ngram_ = 0, per_gram_ = 0, ple_heads_ = 0, ple_dim_ = 0, ple_taps_ = 0;
     int32_t ple_eos_ = -1, ple_img_ = -1;

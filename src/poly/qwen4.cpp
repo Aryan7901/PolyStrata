@@ -330,8 +330,11 @@ void Qwen4::assign_scratch() {
     gate_ = fbuf(n * hcw);
     inj_a_ = fbuf(n * hc_);
     inj_f_ = fbuf(n * hc_);
-    xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * n / sizeof(float) + 1);
-    loq_ = fbuf(kernels::native_q8_1_bytes(lr_) * n / sizeof(float) + 1);
+    if (const char* value = std::getenv("Q4_HC_FUSE")) hc_fused_ = std::atoi(value) == 1;
+    if (hc_fused_) {
+        xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * n / sizeof(float) + 1);
+        loq_ = fbuf(kernels::native_q8_1_bytes(lr_) * n / sizeof(float) + 1);
+    }
 
     const size_t heads = n * n_head_ * head_dim_, kv = n * n_kv_ * head_dim_;
     const size_t rec = n * (2 * (size_t) conv_dim_ + 2 * (size_t) d_inner_ + 2 * (size_t) v_heads_);
@@ -396,15 +399,11 @@ void Qwen4::assign_scratch() {
 // logits of the block's output into inject (hc a token) when the mixer has them.  With post_x, the block before it
 // is first added to the streams (q4_hc_post: r += post_x * 2 sigmoid(post_inject)); with out_q8, out's Q8_1 blocks
 // are written there too.  Five launches: the norm, the low-rank down and up products each with its input's Q8_1
-// made by the kernel before it, and the gated mean (Q4_HC_FUSE=0: the separate launches, the same values).
+// made by the kernel before it, and the gated mean. Q4_HC_FUSE=1 enables these fused launches.
 void Qwen4::hc_mix(const Hc& h, float* r, float* out, float* inject, int n, const float* post_x,
                    const float* post_inject, void* out_q8) {
-    static const bool fuse = [] {
-        const char* e = std::getenv("Q4_HC_FUSE");
-        return !(e && std::atoi(e) == 0);
-    }();
     const int extra = inject ? hc_ : 0;
-    if (!fuse) {
+    if (!hc_fused_) {
         if (post_x) q4_hc_post(post_x, post_inject, r, n_embd_, hc_, n, st_);
         q4_hc_norm(r, fp(h.norm), xh_, n_embd_, hc_, n, rms_eps_, st_);
         lin(h.down, xh_, li_, n);
