@@ -26,6 +26,11 @@ protected:
     void load_layer(int il) override;
     void begin_pass() override;
     void check_draft_block() override;
+    void load_drafter() override;
+    void draft_step(int32_t token, int i) override;
+    float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n) override;
+    int draft_width() const override { return hc_ * n_embd_; }
+    void draft_out(int first, int rows, float* h) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return true; }
     int guess_vocab() const override { return 131072; }

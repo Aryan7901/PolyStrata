@@ -511,6 +511,13 @@ protected:
     /// Whether the model has an output norm (output_norm.weight) for load() to upload as out_norm_; false: the
     /// architecture's output_rows() norms by other means (Qwen4: its output hyper-connection mixer).
     virtual bool out_norm() const { return true; }
+    /// The floats of a draft row (hn_): what the draft block reads of the model for a token.  n_embd: the model's
+    /// normed output (output_rows()); an architecture whose draft block reads more (Qwen4: the hc residual streams)
+    /// says how many, and writes them with draft_out().
+    virtual int draft_width() const { return n_embd_; }
+    /// The draft rows of `rows` tokens from row `first` of the call into h, draft_width() floats a row.  Called in
+    /// place of output_rows() for the draft rows only when draft_width() is not n_embd.
+    virtual void draft_out(int first, int rows, float* h) { output_rows(first, rows, h); }
     /// What a token's embedding is multiplied by on its way in.
     virtual float embed_scale() const { return 1.f; }
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
@@ -611,7 +618,7 @@ protected:
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
-    float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
+    virtual float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     void draft_rows(const int32_t* tokens, int first, int n);
     void guess_block(int32_t token);
     const Image* image_at(int64_t row) const;

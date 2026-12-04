@@ -3104,8 +3104,8 @@ void Engine::alloc() {
     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
-    state_n_ = rec_n_ + (draft_ ? (size_t) n_embd_ : 0);
-    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * n_embd_ : 0);
+    state_n_ = rec_n_ + (draft_ ? (size_t) draft_width() : 0);
+    const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * draft_width() : 0);
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_) {
         hn_ = state_ + rec_n_;
@@ -3320,7 +3320,7 @@ void Engine::save_state(uint8_t* dst) {
 // next one with.  It lies behind the layers' state.
 void Engine::save_last(uint8_t* dst) {
     if (!draft_) return;
-    ck(cudaMemcpy(dst + rec_n_ * sizeof(float), hn_, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost),
+    ck(cudaMemcpy(dst + rec_n_ * sizeof(float), hn_, (size_t) draft_width() * sizeof(float), cudaMemcpyDeviceToHost),
        "save state");
 }
 
@@ -5609,15 +5609,26 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     const bool every = draft_ || every_output();
-    float* h = draft_ ? hn_ + n_embd_ : xn_;
+    const int dw = draft_width();
+    const bool apart = draft_ && dw != n_embd_;   // the draft rows are not the normed outputs
+    float* h = draft_ ? hn_ + dw : xn_;
     if (want_logits || every) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump;
         const int m = every ? n : 1;
         const auto tail = [&] {
-            output_rows(n - m, m, h);
-            dbg("out_norm", n_layer_, h, n_embd_);
-            if (!want_logits) return;
-            output_logits(h + (size_t) (m - 1) * n_embd_, logits_, 1);
+            const float* out = h + (size_t) (m - 1) * n_embd_;
+            if (apart) {
+                draft_out(n - m, m, h);
+                if (!want_logits) return;
+                output_rows(n - 1, 1, xn_);
+                out = xn_;
+                dbg("out_norm", n_layer_, xn_, n_embd_);
+            } else {
+                output_rows(n - m, m, h);
+                dbg("out_norm", n_layer_, h, n_embd_);
+                if (!want_logits) return;
+            }
+            output_logits(out, logits_, 1);
             finish_logits(logits_, 1);
             ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                cs(st_)),
@@ -5814,8 +5825,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (il < n_layer_) {
                     layer(il, call.m);
                 } else {
-                    float* h = draft_ ? hn_ + n_embd_ : xn_;
-                    output_rows(0, call.m, h);
+                    float* h = draft_ ? hn_ + draft_width() : xn_;
+                    if (draft_ && draft_width() != n_embd_) draft_out(0, call.m, h);
+                    else output_rows(0, call.m, h);
                     if (every_output()) outputs(pos_, call.m, h);
                     if (draft_) {
                         draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0,
@@ -5927,9 +5939,15 @@ void Engine::window(const int32_t* tokens, int t) {
         next_->window(tokens, t);
         return;
     }
-    float* h = draft_ ? hn_ + n_embd_ : xn_;
-    output_rows(0, t, h);
-    output_logits(h, wlogits_, t);
+    float* h = draft_ ? hn_ + draft_width() : xn_;
+    if (draft_ && draft_width() != n_embd_) {
+        draft_out(0, t, h);
+        output_rows(0, t, xn_);
+        output_logits(xn_, wlogits_, t);
+    } else {
+        output_rows(0, t, h);
+        output_logits(h, wlogits_, t);
+    }
     finish_logits(wlogits_, t);
     ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
        "logits");
@@ -6031,12 +6049,12 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
 // and hn_'s row i is the model's output for the token before it.  A row is all a later guess reads of a token, so
 // the rest of the block is not computed for it.  Then the call's last output is the one the next token pairs with.
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) draft_width();
     if (block_layer_ && first < n) {
         draft_input(tokens + first, pos_ + first, hn_ + (size_t) first * e, n - first);
         block_rows(pos_ + first, n - first);
     }
-    copy2(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+    copy2(hn_ + (size_t) n * e, hn_, (int) e, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
 }
 

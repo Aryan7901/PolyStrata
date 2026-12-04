@@ -24,6 +24,9 @@ void q4_hc_mean(const float* xn, const float* gate, float* out, int n_embd, int 
 /// r[row][s][i] += x[row][i] * 2 * sigmoid(inject[row][s]).
 void q4_hc_post(const float* x, const float* inject, float* r, int n_embd, int hc, int rows, void* stream);
 
+/// The MTP block's input rows: row (t * hc + s) = [e[t] (n_embd) ; h[t][s] (n_embd)], 2 * n_embd floats.
+void q4_mtp_cat(const float* e, const float* h, float* cat, int n_embd, int hc, int rows, void* stream);
+
 // ---- the n-gram embedding (PLE)
 
 /// For each token and stream: g = <rmsnorm(key_s) * nk_s, rmsnorm(r_s) * nq_s> / sqrt(n_embd), gate =

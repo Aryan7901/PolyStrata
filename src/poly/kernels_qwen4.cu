@@ -89,6 +89,14 @@ __global__ void hc_post_kernel(const float* __restrict__ x, const float* __restr
     *dst = x[row * n + i] * p + *dst;
 }
 
+__global__ void mtp_cat_kernel(const float* __restrict__ e, const float* __restrict__ h, float* __restrict__ cat,
+                               int n, int hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * n) return;
+    const size_t t = blockIdx.z, s = blockIdx.y;
+    cat[(t * hc + s) * 2 * n + i] = i < n ? e[t * n + i] : h[(t * hc + s) * n + (i - n)];
+}
+
 // ---- PLE
 
 // A block a token's stream: the gate of the stream from its key and its residual, then the gated value.
@@ -395,6 +403,12 @@ void q4_hc_post(const float* x, const float* inject, float* r, int n_embd, int h
     if (rows <= 0) return;
     hc_post_kernel<<<dim3(grid(n_embd, 256), hc, rows), 256, 0, cs(stream)>>>(x, inject, r, n_embd, hc);
     ck("q4_hc_post");
+}
+
+void q4_mtp_cat(const float* e, const float* h, float* cat, int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    mtp_cat_kernel<<<dim3(grid(2 * n_embd, 256), hc, rows), 256, 0, cs(stream)>>>(e, h, cat, n_embd, hc);
+    ck("q4_mtp_cat");
 }
 
 void q4_ple_gate(const float* key, const float* r, const float* nk, const float* nq, const float* value, float* gated,

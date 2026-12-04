@@ -56,13 +56,6 @@ void Qwen4::load_geometry() {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
     if (opt_.batch > 0) throw std::runtime_error("--batch is not supported for qwen4exp models yet");
-    // TODO(qwen4 MTP): the draft block runs once Engine's draft rows are hc streams wide
-    if (draft_) {
-        std::fprintf(stderr, "strata-poly: qwen4exp: the MTP block is not wired yet; loading without it\n");
-        draft_ = false;
-        block_ = nullptr;
-        block_layer_ = false;
-    }
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
@@ -585,6 +578,91 @@ void Qwen4::block_rows(int64_t pos, int n) {
     Block& B = blocks_[(size_t) n_layer_];
     attn_store(B, pos, n);
     qsa_store(B, pos, n);
+}
+
+// ---- the draft block (MTP): one more QSA attention layer and MoE layer with hyper-connections of its own, fed by
+// [enorm(e) ; hnorm(h)_s] through eh_proj for each stream s, where h is the model's residual streams for the token
+// before (or the block's own, from the second guess on); its own mixer before the shared output matrix.
+
+void Qwen4::load_drafter() {
+    check_draft_block();
+    Block& B = blocks_[(size_t) n_layer_];
+    auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
+        return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
+    };
+    const int hcw = hc_ * n_embd_;
+    B.eh_proj = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, kAnyMat);
+    B.enorm = part("nextn.enorm.weight", n_embd_, 1, kF32);
+    B.hnorm = part("nextn.hnorm.weight", hcw, 1, kF32);
+    B.head.norm = part("nextn.hc_head_norm.weight", hcw, 1, kF32);
+    B.head.down = part("nextn.hc_head_down.weight", hcw, lr_, kAnyMat);
+    B.head.up = part("nextn.hc_head_up.weight", lr_, hcw, kAnyMat);
+}
+
+// The model's residual streams of `rows` tokens from row `first`: what the draft block reads.
+void Qwen4::draft_out(int first, int rows, float* h) {
+    const size_t hcw = (size_t) hc_ * n_embd_;
+    ck(cudaMemcpyAsync(h, r_ + (size_t) first * hcw, (size_t) rows * hcw * sizeof(float), cudaMemcpyDeviceToDevice,
+                       cs(st_)),
+       "draft rows");
+}
+
+// The draft block's residual streams for n tokens from `row` (in r_, which is free between the model's calls), from
+// each token's embedding and h, the streams it pairs with (draft_width() a token).  Leaves the block's attention
+// mixer output in xn_ and xq_ and its scatter logits in inj_a_.
+float* Qwen4::draft_input(const int32_t* tokens, int64_t row, const float* h, int n) {
+    const size_t e = (size_t) n_embd_, hcw = (size_t) hc_ * n_embd_;
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+    }
+    for (int t = 0; t < n; ++t) input(tokens[t], row + t, h_r_ + (size_t) t * e);
+    if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+    else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    Block& B = blocks_[(size_t) n_layer_];
+    rms_norm(cur_, fp(B.enorm), ao_, n_embd_, n, rms_eps_, st_);
+    q4_hc_norm(h, fp(B.hnorm), xh_, n_embd_, hc_, n, rms_eps_, st_);
+    float* cat = proj_;   // the recurrent layers' scratch: n * hc rows of 2 * n_embd
+    q4_mtp_cat(ao_, xh_, cat, n_embd_, hc_, n, st_);
+    // lin()'s quantized input has room for rows_ * widest() values: half a call's tokens at a time
+    const int step = std::max(1, rows_ * widest() / (hc_ * 2 * n_embd_));
+    for (int t = 0, c; t < n; t += c) {
+        c = std::min(step, n - t);
+        lin(B.eh_proj, cat + (size_t) t * hc_ * 2 * e, r_ + (size_t) t * hcw, c * hc_);
+    }
+    hc_mix(B.hc_attn, r_, xn_, inj_a_, n);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    return r_;
+}
+
+// One token through the draft block at pos() + i; its scores into logits_, and its residual streams into hn_'s
+// second row for the next guess.
+void Qwen4::draft_step(int32_t token, int i) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const size_t hcw = (size_t) hc_ * n_embd_;
+    float* own = hn_ + hcw;
+    draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
+    attn(B, pos_ + i, 1);
+    q4_hc_post(ao_, inj_a_, r_, n_embd_, hc_, 1, st_);
+    hc_mix(B.hc_ffn, r_, xn_, inj_f_, 1);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    moe_router(L, 1);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, 1);
+    tok_ = nullptr;   // a guess's row has no token of the sequence
+    if (moe(L, n_layer_, 1)) moe_add(1);
+    q4_hc_post(fo_, inj_f_, r_, n_embd_, hc_, 1, st_);
+    ck(cudaMemcpyAsync(own, r_, hcw * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "draft");
+    hc_mix(B.head, r_, xn_, nullptr, 1);
+    Dev head = output_;   // the matrix's first rows are the common tokens'
+    head.n_out = draft_rows();
+    lin(head, xn_, logits_, 1);
+    finish_logits(logits_, 1);
 }
 
 // ---- the sequence's state and rows
