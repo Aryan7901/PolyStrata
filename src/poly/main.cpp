@@ -389,6 +389,9 @@ struct Session {
         int64_t ds_verified = 0, ds_right = 0, lk_verified = 0, lk_right = 0;
         double ms_by_t[strata::spec::DraftPolicy::kMaxT + 1] = {};   // round ms by window (timed rounds), their count:
         int64_t timed_by_t[strata::spec::DraftPolicy::kMaxT + 1] = {};
+        // the draft block's guesses (Engine::draft()): the ms each one took by its place in the round, and their count
+        double guess_ms[strata::spec::DraftPolicy::kMaxT] = {};
+        int64_t guess_n[strata::spec::DraftPolicy::kMaxT] = {};
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
     };
@@ -530,8 +533,8 @@ struct Session {
                 const bool room = engine.pos() + most <= engine.max_context();
                 const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 const int match = repeats.last_match();
-                ++r.rounds;
                 if (engine.drafts_blocks()) {
+                    ++r.rounds;
                     // A drafter that drafts a block at once and states each draft's chance (DSpark): the window is
                     // the one with the most tokens a millisecond expected from the chances and the measured costs
                     // of each window (DraftWindows), against the repeat's window.  Whether the drafter is asked at
@@ -627,15 +630,22 @@ struct Session {
                         float p = 0.f;
                         const Clock::time_point asked_at = Clock::now();
                         d[n_d] = engine.draft(from, n_d, &p);
-                        if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                        const double took = ms_since(asked_at);
+                        r.guess_ms[n_d] += took;
+                        ++r.guess_n[n_d];
+                        if (!guesses.takes(n_d, p, took)) break;
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
+                ++r.rounds;
+                ++r.by_t[use.t];
                 if (use.t == 1) {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = pick(engine.logits());
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    const double ms1 = count(1, 1);
+                    if (ms1 > 0) r.ms_by_t[1] += ms1, ++r.timed_by_t[1];
+                    policy.observe(false, 1, 0, 0, ms1);
                     continue;
                 }
                 w[0] = t;
@@ -651,7 +661,12 @@ struct Session {
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                policy.observe(use.lookup, use.t, right, match, count(use.t, right + 1));
+                (use.lookup ? r.lk_verified : r.ds_verified) += use.t - 1;
+                (use.lookup ? r.lk_right : r.ds_right) += right;
+                r.drafted += use.lookup;   // here: the rounds whose window was the repeat's
+                const double msw = count(use.t, right + 1);
+                if (msw > 0) r.ms_by_t[use.t] += msw, ++r.timed_by_t[use.t];
+                policy.observe(use.lookup, use.t, right, match, msw);
                 if (!more) break;
             }
         }
@@ -1390,6 +1405,27 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     std::fprintf(stderr, "experts in VRAM at the end: %d of %d (%.2f GiB), %lld MiB of VRAM free\n",
                  ss.engine.cached_experts(), ss.engine.total_experts(), ss.engine.cached_gib(),
                  (long long) ss.engine.vram_free_mib());
+    if (!ss.engine.drafts_blocks() && r.rounds > 0) {   // the draft block and the repeats: windows and guesses
+        std::string by, gs;
+        for (int t = 1; t <= strata::spec::DraftPolicy::kMaxT; ++t)
+            if (r.by_t[t]) {
+                char c[48] = "";
+                if (r.timed_by_t[t]) std::snprintf(c, sizeof c, "@%.2fms", r.ms_by_t[t] / (double) r.timed_by_t[t]);
+                by += " " + std::to_string(t) + ":" + std::to_string(r.by_t[t]) + c;
+            }
+        for (int i = 0; i < strata::spec::DraftPolicy::kMaxT; ++i)
+            if (r.guess_n[i]) {
+                char c[64];
+                std::snprintf(c, sizeof c, " %d:%lld@%.3fms", i, (long long) r.guess_n[i], r.guess_ms[i] / (double) r.guess_n[i]);
+                gs += c;
+            }
+        std::fprintf(stderr,
+                     "draft: %lld rounds, %.2f tokens a round; block guesses right %lld of %lld (%.1f%%), repeat windows "
+                     "%lld with %lld of %lld right; windows by tokens%s; guesses by place%s\n",
+                     (long long) r.rounds, (double) r.produced / (double) r.rounds, (long long) r.ds_right,
+                     (long long) r.ds_verified, r.ds_verified ? 100.0 * (double) r.ds_right / (double) r.ds_verified : 0.0,
+                     (long long) r.drafted, (long long) r.lk_right, (long long) r.lk_verified, by.c_str(), gs.c_str());
+    }
     if (ss.engine.drafts_blocks()) {   // DSpark: its drafts and windows
         std::string by;
         for (int t = 1; t <= strata::spec::DraftPolicy::kMaxT; ++t)

@@ -296,7 +296,7 @@ __global__ void idx_store_kernel(const float* __restrict__ key, half* __restrict
 // One block a token of the call; the tokens that do not end a block of kpool have nothing to do.  dim threads.
 __global__ void idx_pool_kernel(const half* __restrict__ ring, int ring_rows, half* __restrict__ pool,
                                 const float* __restrict__ w, int dim, int kpool, int n_rot, float theta_scale,
-                                float eps, long long pos, const long long* __restrict__ at) {
+                                float eps, long long pos, const long long* __restrict__ at, int pool_ring) {
     __shared__ float part[32];
     __shared__ float vals[256];
     const long long last = (at ? *at : pos) + blockIdx.x;
@@ -322,7 +322,8 @@ __global__ void idx_pool_kernel(const half* __restrict__ ring, int ring_rows, ha
         const float x0 = vals[j], x1 = vals[j + half_rot];
         y = d < half_rot ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
     }
-    pool[size_t(last / kpool) * dim + d] = __float2half(y);
+    const long long b = last / kpool;
+    pool[size_t(pool_ring > 0 ? b % pool_ring : b) * dim + d] = __float2half(y);
 }
 
 constexpr int SCORE_TOK = 8, SCORE_POOLS = 32, SCORE_DIM = 128, SCORE_HEADS = 4;
@@ -332,7 +333,8 @@ constexpr int SCORE_TOK = 8, SCORE_POOLS = 32, SCORE_DIM = 128, SCORE_HEADS = 4;
 __global__ void __launch_bounds__(256) idx_score_kernel(const float* __restrict__ q, const half* __restrict__ pool,
                                                         float* __restrict__ score, int score_stride, int kpool,
                                                         float scale, long long pos, int rows,
-                                                        const long long* __restrict__ at) {
+                                                        const long long* __restrict__ at, long long base,
+                                                        int pool_ring) {
     if (at) pos = *at;
     __shared__ float qs[SCORE_TOK][SCORE_HEADS * SCORE_DIM];
     __shared__ float ks[SCORE_POOLS][SCORE_DIM + 1];
@@ -346,7 +348,9 @@ __global__ void __launch_bounds__(256) idx_score_kernel(const float* __restrict_
     }
     for (int i = threadIdx.x; i < SCORE_POOLS * SCORE_DIM; i += blockDim.x) {
         const int p = i / SCORE_DIM, d = i % SCORE_DIM;
-        ks[p][d] = p0 + p < n_last ? __half2float(pool[size_t(p0 + p) * SCORE_DIM + d]) : 0.0f;
+        const long long b = base + p0 + p;
+        ks[p][d] = p0 + p < n_last ? __half2float(pool[size_t(pool_ring > 0 ? b % pool_ring : b) * SCORE_DIM + d])
+                                   : 0.0f;
     }
     __syncthreads();
     const int t = threadIdx.x / SCORE_POOLS, p = threadIdx.x % SCORE_POOLS;
@@ -901,24 +905,37 @@ void q4_idx_store(const float* key, uint16_t* ring, int ring_rows, int dim, int6
 }
 
 void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const float* w, int dim, int kpool, int n_rot,
-                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream) {
+                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream, int pool_ring) {
     if (rows <= 0) return;
     if (dim > 256) throw std::invalid_argument("q4_idx_pool: keys of 256 values at most");
     idx_pool_kernel<<<rows, std::max(32, (dim + 31) / 32 * 32), 0, cs(stream)>>>(
-        (const half*) ring, ring_rows, (half*) pool, w, dim, kpool, n_rot, theta_scale, eps, (long long) pos, at);
+        (const half*) ring, ring_rows, (half*) pool, w, dim, kpool, n_rot, theta_scale, eps, (long long) pos, at,
+        pool_ring);
     ck("q4_idx_pool");
 }
 
 void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_stride, int dim, int n_head,
-                  int kpool, float scale, int64_t pos, int rows, void* stream, const long long* at, int max_pools) {
+                  int kpool, float scale, int64_t pos, int rows, void* stream, const long long* at, int max_pools,
+                  int64_t base, int pool_ring) {
     if (rows <= 0) return;
     if (dim != SCORE_DIM || n_head != SCORE_HEADS)
         throw std::invalid_argument("q4_idx_score: 4 heads of 128 values only");
     const int n_pool = at ? max_pools : int((pos + rows) / kpool);
     if (n_pool <= 0) return;
     idx_score_kernel<<<dim3(grid(n_pool, SCORE_POOLS), grid(rows, SCORE_TOK)), 256, 0, cs(stream)>>>(
-        q, (const half*) pool, score, score_stride, kpool, scale, (long long) pos, rows, at);
+        q, (const half*) pool, score, score_stride, kpool, scale, (long long) pos, rows, at, (long long) base, pool_ring);
     ck("q4_idx_score");
+}
+
+__global__ void sel_ring_kernel(int32_t* __restrict__ sel, int n, long long add, int ring) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) sel[i] = int32_t((sel[i] + add) % ring);
+}
+
+void q4_sel_ring(int32_t* sel, int n, int64_t add, int ring, void* stream) {
+    if (n <= 0) return;
+    sel_ring_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(sel, n, (long long) add, ring);
+    ck("q4_sel_ring");
 }
 
 size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim) {
