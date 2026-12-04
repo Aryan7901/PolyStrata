@@ -128,14 +128,21 @@ void Qwen4::load_geometry() {
             ple_voc_[(size_t) h] = voc->items[(size_t) h].u;
             need(ple_voc_[(size_t) h] > 0, "a PLE head has no rows");
         }
-        const TensorInfo* t = gg_->find("per_layer_token_embd.weight");
+        // --ple: the table of another file (Unsloth's Q8_0 engram file), in place of the model's own
+        if (!opt_.ple_table.empty()) ple_file_ = std::make_unique<Shards>(opt_.ple_table);
+        const Shards& tf = ple_file_ ? *ple_file_ : *gg_;
+        const TensorInfo* t = tf.find("per_layer_token_embd.weight");
+        if (ple_file_ && !t) throw std::runtime_error(opt_.ple_table + " has no per_layer_token_embd.weight");
         need(t && t->shape.size() == 2 && (int64_t) t->shape[0] == ple_dim_, "no per_layer_token_embd.weight");
         const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) t->type);
         need(tt && tt->to_float && ple_dim_ % tt->blck_size == 0, "per_layer_token_embd.weight is of a type ggml cannot read");
         ple_type_ = t->type;
         ple_rows_ = t->shape[1];
         ple_row_ = ggml_row_size((ggml_type) t->type, ple_dim_);
-        ple_tab_ = home(*t).data(*t);
+        ple_tab_ = ple_file_ ? ple_file_->data(*t) : home(*t).data(*t);
+        if (ple_file_)
+            std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table from %s (%s, %llu rows)\n",
+                         opt_.ple_table.c_str(), ggml_type_name((ggml_type) t->type), (unsigned long long) ple_rows_);
         for (int h = 0; h < ple_heads_; ++h)
             need(ple_off_[(size_t) h] + ple_voc_[(size_t) h] <= ple_rows_, "a PLE head is past the table's end");
     }
@@ -323,6 +330,8 @@ void Qwen4::assign_scratch() {
     gate_ = fbuf(n * hcw);
     inj_a_ = fbuf(n * hc_);
     inj_f_ = fbuf(n * hc_);
+    xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * n / sizeof(float) + 1);
+    loq_ = fbuf(kernels::native_q8_1_bytes(lr_) * n / sizeof(float) + 1);
 
     const size_t heads = n * n_head_ * head_dim_, kv = n * n_kv_ * head_dim_;
     const size_t rec = n * (2 * (size_t) conv_dim_ + 2 * (size_t) d_inner_ + 2 * (size_t) v_heads_);
@@ -384,14 +393,33 @@ void Qwen4::assign_scratch() {
 }
 
 // The hyper-connection mixer of n tokens' streams r: their gated mean into out (n_embd a token), and the scatter
-// logits of the block's output into inject (hc a token) when the mixer has them.
-void Qwen4::hc_mix(const Hc& h, const float* r, float* out, float* inject, int n) {
+// logits of the block's output into inject (hc a token) when the mixer has them.  With post_x, the block before it
+// is first added to the streams (q4_hc_post: r += post_x * 2 sigmoid(post_inject)); with out_q8, out's Q8_1 blocks
+// are written there too.  Five launches: the norm, the low-rank down and up products each with its input's Q8_1
+// made by the kernel before it, and the gated mean (Q4_HC_FUSE=0: the separate launches, the same values).
+void Qwen4::hc_mix(const Hc& h, float* r, float* out, float* inject, int n, const float* post_x,
+                   const float* post_inject, void* out_q8) {
+    static const bool fuse = [] {
+        const char* e = std::getenv("Q4_HC_FUSE");
+        return !(e && std::atoi(e) == 0);
+    }();
     const int extra = inject ? hc_ : 0;
-    q4_hc_norm(r, fp(h.norm), xh_, n_embd_, hc_, n, rms_eps_, st_);
-    lin(h.down, xh_, li_, n);
-    q4_hc_lo(li_, lo_, inject, lr_, extra, hc_, n, st_);
-    lin(h.up, lo_, gate_, n);
-    q4_hc_mean(xh_, gate_, out, n_embd_, hc_, n, st_);
+    if (!fuse) {
+        if (post_x) q4_hc_post(post_x, post_inject, r, n_embd_, hc_, n, st_);
+        q4_hc_norm(r, fp(h.norm), xh_, n_embd_, hc_, n, rms_eps_, st_);
+        lin(h.down, xh_, li_, n);
+        q4_hc_lo(li_, lo_, inject, lr_, extra, hc_, n, st_);
+        lin(h.up, lo_, gate_, n);
+        q4_hc_mean(xh_, gate_, out, n_embd_, hc_, n, st_);
+        if (out_q8) kernels::native_quantize_q8_1(out, out_q8, n_embd_ * n, 1, st_);
+        return;
+    }
+    q4_hc_post_norm_q8(post_x, post_inject, r, fp(h.norm), xh_, xhq_, n_embd_, hc_, n, rms_eps_, st_);
+    lin(h.down, xh_, li_, n, xhq_);
+    q4_hc_lo_q8(li_, lo_, loq_, inject, lr_, extra, hc_, n, st_);
+    lin(h.up, lo_, gate_, n, loq_);
+    if (out_q8) q4_hc_mean_q8(xh_, gate_, out, out_q8, n_embd_, hc_, n, st_);
+    else q4_hc_mean(xh_, gate_, out, n_embd_, hc_, n, st_);
 }
 
 // The token the n-gram hash reads at a row: a picture's row hashes as the image token.
@@ -412,8 +440,9 @@ void Qwen4::after_load() {
         std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table is read through the mapping (Q4_PLE_IO=mmap)\n");
         return;
     }
-    const auto views = gg_->views();
-    const auto& paths = gg_->paths();
+    const Shards& tf = ple_file_ ? *ple_file_ : *gg_;
+    const auto views = tf.views();
+    const auto& paths = tf.paths();
     size_t f = views.size();
     for (size_t i = 0; i < views.size(); ++i)
         if (views[i].first && ple_tab_ >= views[i].first && ple_tab_ < views[i].first + views[i].second) f = i;
@@ -683,15 +712,12 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
 void Qwen4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     if (B.ple) ple(B, n);
-    hc_mix(B.hc_attn, r_, xn_, inj_a_, n);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    hc_mix(B.hc_attn, r_, xn_, inj_a_, n, nullptr, nullptr, xq_);
     dbg("attn_in", il, xn_, n_embd_);
     if (B.gdn) gdn(B, n);
     else attn(B, pos_, n);
     dbg("attn", il, ao_, n_embd_);
-    q4_hc_post(ao_, inj_a_, r_, n_embd_, hc_, n, st_);
-    hc_mix(B.hc_ffn, r_, xn_, inj_f_, n);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    hc_mix(B.hc_ffn, r_, xn_, inj_f_, n, ao_, inj_a_, xq_);   // the attention's output into the streams first
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
 }

@@ -1387,6 +1387,9 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
                  st.route_wait_ms / (double) std::max<int64_t>(st.tokens, 1), (long long) st.swapped_experts,
                  (long long) st.tail_experts, (long long) r.guessed_right, (long long) r.guessed,
                  (long long) st.igpu_experts);
+    std::fprintf(stderr, "experts in VRAM at the end: %d of %d (%.2f GiB), %lld MiB of VRAM free\n",
+                 ss.engine.cached_experts(), ss.engine.total_experts(), ss.engine.cached_gib(),
+                 (long long) ss.engine.vram_free_mib());
     if (ss.engine.drafts_blocks()) {   // DSpark: its drafts and windows
         std::string by;
         for (int t = 1; t <= strata::spec::DraftPolicy::kMaxT; ++t)
@@ -1536,6 +1539,8 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
+                 "  --ple FILE             Qwen4: the n-gram table (per_layer_token_embd) from this GGUF in place of the\n"
+                 "                         model's own (Unsloth's Q8_0 engram file)\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file); for Inkling 2,\n"
                  "                         its DSpark drafter (a dflash GGUF of the official mtp.safetensors): a\n"
@@ -1703,6 +1708,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
+        else if (a == "--ple") o.ple_table = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());

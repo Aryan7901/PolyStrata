@@ -3,6 +3,8 @@
 // ggml ops they use (rms_norm, rope NeoX, lightning_indexer, top_k_mask, flash attention).
 #include "kernels_qwen4.hpp"
 
+#include "strata/kernels/q8_1_finite.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -95,6 +97,89 @@ __global__ void mtp_cat_kernel(const float* __restrict__ e, const float* __restr
     if (i >= 2 * n) return;
     const size_t t = blockIdx.z, s = blockIdx.y;
     cat[(t * hc + s) * 2 * n + i] = i < n ? e[t * n + i] : h[(t * hc + s) * n + (i - n)];
+}
+
+
+// ---- the mixers' fused forms: the same arithmetic as the kernels above, and the Q8_1 blocks of what they write for
+// the product after them (native_quantize_q8_1_kernel's, a warp a 32-value block: the store of kernels_inkling.cu,
+// whose division is the fast-math one that kernel is built with)
+
+struct Q81 {
+    __half2 ds;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ void store_q8_1(float xi, Q81* y, size_t i) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    const float d = kernels::q8_1_finite(__fdividef(amax, 127.0f));
+    int8_t q = 0;
+    if (amax != 0.0f) {
+        const float r = roundf(__fdividef(xi, d));
+        q = (int8_t) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : r);
+    }
+    y[i / 32].qs[i % 32] = q;
+    if (i % 32 == 0) y[i / 32].ds = kernels::q8_1_ds(d, sum);
+}
+
+// hc_post_kernel (when x is given) then hc_norm_kernel on the stream, and the normed stream's Q8_1.  A block of 256 a
+// token's stream; n a multiple of 256.
+__global__ void hc_post_norm_q8_kernel(const float* __restrict__ x, const float* __restrict__ inject,
+                                       float* __restrict__ r, const float* __restrict__ w, float* __restrict__ y,
+                                       Q81* __restrict__ yq, int n, int hc, float eps) {
+    __shared__ float part[32];
+    const size_t at = size_t(blockIdx.x) * n;
+    const int stream = blockIdx.x % hc;
+    const size_t row = blockIdx.x / hc;
+    float* rs = r + at;
+    float ss = 0.0f;
+    if (x) {
+        const float p = 2.0f * sigmoidf_(inject[row * hc + stream]);
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = x[row * n + i] * p + rs[i];
+            rs[i] = v;
+            ss += v * v;
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) ss += rs[i] * rs[i];
+    }
+    ss = block_sum(ss, part);
+    const float scale = 1.0f / sqrtf(ss / float(n) + eps);
+    const float* ws = w + size_t(stream) * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = rs[i] * scale * ws[i];
+        y[at + i] = v;
+        store_q8_1(v, yq, at + i);
+    }
+}
+
+// hc_lo_kernel and lo's Q8_1 (lr a multiple of 32).  A block a token.
+__global__ void hc_lo_q8_kernel(const float* __restrict__ li, float* __restrict__ lo, Q81* __restrict__ loq,
+                                float* __restrict__ inject, int lr, int extra, float inv) {
+    const int row = blockIdx.x;
+    const float* src = li + size_t(row) * (lr + extra);
+    for (int j = threadIdx.x; j < lr; j += blockDim.x) {
+        const float v = siluf_(src[j] * inv);
+        lo[size_t(row) * lr + j] = v;
+        store_q8_1(v, loq, size_t(row) * lr + j);
+    }
+    if (threadIdx.x < extra) inject[size_t(row) * extra + threadIdx.x] = src[lr + threadIdx.x] * inv;
+}
+
+// hc_mean_kernel and its output's Q8_1 (n a multiple of 32).
+__global__ void hc_mean_q8_kernel(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out,
+                                  Q81* __restrict__ outq, int n, int hc, float inv) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t row = blockIdx.y, base = row * hc * n + i;
+    float sum = 0.0f;
+    for (int s = 0; s < hc; ++s) sum += xn[base + size_t(s) * n] * sigmoidf_(gate[base + size_t(s) * n]);
+    const float v = inv * sum;
+    out[row * n + i] = v;
+    store_q8_1(v, outq, row * n + i);
 }
 
 // ---- PLE
@@ -757,6 +842,31 @@ void q4_mtp_cat(const float* e, const float* h, float* cat, int n_embd, int hc, 
     if (rows <= 0) return;
     mtp_cat_kernel<<<dim3(grid(2 * n_embd, 256), hc, rows), 256, 0, cs(stream)>>>(e, h, cat, n_embd, hc);
     ck("q4_mtp_cat");
+}
+
+void q4_hc_post_norm_q8(const float* x, const float* inject, float* r, const float* w, float* y, void* yq, int n_embd,
+                        int hc, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (n_embd % 256 != 0) throw std::invalid_argument("q4_hc_post_norm_q8: streams of a multiple of 256 values");
+    hc_post_norm_q8_kernel<<<rows * hc, 256, 0, cs(stream)>>>(x, inject, r, w, y, (Q81*) yq, n_embd, hc, eps);
+    ck("q4_hc_post_norm_q8");
+}
+
+void q4_hc_lo_q8(const float* li, float* lo, void* loq, float* inject, int lr, int extra, int hc, int rows,
+                 void* stream) {
+    if (rows <= 0) return;
+    if (lr % 32 != 0 || extra > 32) throw std::invalid_argument("q4_hc_lo_q8: lr a multiple of 32");
+    hc_lo_q8_kernel<<<rows, std::min(1024, std::max(lr, 32)), 0, cs(stream)>>>(li, lo, (Q81*) loq, inject, lr, extra,
+                                                                              1.0f / float(hc));
+    ck("q4_hc_lo_q8");
+}
+
+void q4_hc_mean_q8(const float* xn, const float* gate, float* out, void* outq, int n_embd, int hc, int rows,
+                   void* stream) {
+    if (rows <= 0) return;
+    hc_mean_q8_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(xn, gate, out, (Q81*) outq, n_embd, hc,
+                                                                            1.0f / float(hc));
+    ck("q4_hc_mean_q8");
 }
 
 void q4_ple_gate(const float* key, const float* r, const float* nk, const float* nq, const float* value, float* gated,

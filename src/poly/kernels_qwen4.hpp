@@ -27,6 +27,16 @@ void q4_hc_post(const float* x, const float* inject, float* r, int n_embd, int h
 /// The MTP block's input rows: row (t * hc + s) = [e[t] (n_embd) ; h[t][s] (n_embd)], 2 * n_embd floats.
 void q4_mtp_cat(const float* e, const float* h, float* cat, int n_embd, int hc, int rows, void* stream);
 
+/// The mixers' fused forms (the same values as q4_hc_post + q4_hc_norm, q4_hc_lo and q4_hc_mean), each also
+/// writing the Q8_1 blocks of its output that native_quantize_q8_1() would (yq, loq, outq), for the product after
+/// it.  q4_hc_post_norm_q8: x null leaves r as it is (no post).
+void q4_hc_post_norm_q8(const float* x, const float* inject, float* r, const float* w, float* y, void* yq, int n_embd,
+                        int hc, int rows, float eps, void* stream);
+void q4_hc_lo_q8(const float* li, float* lo, void* loq, float* inject, int lr, int extra, int hc, int rows,
+                 void* stream);
+void q4_hc_mean_q8(const float* xn, const float* gate, float* out, void* outq, int n_embd, int hc, int rows,
+                   void* stream);
+
 // ---- the n-gram embedding (PLE)
 
 /// For each token and stream: g = <rmsnorm(key_s) * nk_s, rmsnorm(r_s) * nq_s> / sqrt(n_embd), gate =

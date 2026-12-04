@@ -108,6 +108,8 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string ple_table;        ///< Qwen4: a GGUF whose per_layer_token_embd replaces the model's own n-gram table
+                                  ///< (--ple, as llama.cpp's; Unsloth's Q8_0 "engram" file)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or

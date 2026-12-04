@@ -100,7 +100,8 @@ private:
         Hc head;
     };
 
-    void hc_mix(const Hc& h, const float* r, float* out, float* inject, int n);
+    void hc_mix(const Hc& h, float* r, float* out, float* inject, int n, const float* post_x = nullptr,
+                const float* post_inject = nullptr, void* out_q8 = nullptr);
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
@@ -161,6 +162,7 @@ private:
     // The table is read with O_DIRECT into a row cache of its own (PleReader), never through the mapping, whose
     // pages would push the CPU's experts out of the page cache.  Q4_PLE_IO=mmap: the mapping, as before.
     std::unique_ptr<strata::ngram::PleReader> ple_io_;
+    std::unique_ptr<Shards> ple_file_;   ///< --ple: the file the table comes from in place of the model's
     struct PleRead {                     ///< a call's rows on their way: the call, its ticket and its raw rows
         int64_t pos = -1;
         int n = 0;
@@ -173,6 +175,7 @@ private:
 
     // device scratch
     float *xh_ = nullptr, *li_ = nullptr, *lo_ = nullptr, *gate_ = nullptr, *inj_a_ = nullptr, *inj_f_ = nullptr;
+    void *xhq_ = nullptr, *loq_ = nullptr;   ///< the normed streams' and lo's Q8_1 blocks (the fused mixer)
     float *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
           *score_ = nullptr, *sg_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr;
