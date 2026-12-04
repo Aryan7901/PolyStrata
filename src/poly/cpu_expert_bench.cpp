@@ -1,10 +1,11 @@
 // src/poly/cpu_expert_bench.cpp - times cpu_experts() the way a decode uses it: one token, a few routed experts a
 // call, drawn from a pool larger than the CPU's caches, in a layer's formats (gate|up and down may differ, as in
 // Unsloth's Inkling 2 files).  Prints the weights' bytes a second and, with --check, how far this file's own
-// kernels are from ggml-cpu's dot products on the same calls (cpu_experts_use_ggml()).
+// kernels are from ggml-cpu's dot products on the same calls (cpu_experts_use_ggml()), and how many output values
+// differ from ggml's in any bit; the exit status is 1 when one does.
 //
 // usage: poly_cpu_expert_bench GU_TYPE [D_TYPE] [experts_per_call] [threads] [calls] [--check]
-//   types by ggml name: nvfp4 q8_0 q4_k q5_k iq4_xs q5_0 iq4_nl ...; D_TYPE defaults to GU_TYPE
+//   types by ggml name: nvfp4 q8_0 q4_K q5_K q6_K iq4_xs q5_0 iq4_nl ...; D_TYPE defaults to GU_TYPE
 #include "cpu_experts.hpp"
 
 #include "ggml.h"
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
     act.lb = 25.f;
     std::uniform_int_distribution<int> pick(0, pool - 1);
     double sum = 0.0, err2 = 0.0, ref2 = 0.0, maxrel = 0.0;
+    long long n_values = 0, n_differ = 0;   // output values, and those whose bits are not ggml's
     std::vector<CpuExpert> ex((size_t) per_call);
     auto run = [&](int i) {
         for (int k = 0; k < per_call; ++k) {
@@ -103,9 +105,11 @@ int main(int argc, char** argv) {
             cpu_experts_use_ggml(false);
             double e2 = 0, r2 = 0;
             for (int j = 0; j < n_embd; ++j) {
+                n_differ += std::memcmp(&out[j], &ref[j], sizeof(float)) != 0;
                 e2 += (double) (out[j] - ref[j]) * (out[j] - ref[j]);
                 r2 += (double) ref[j] * ref[j];
             }
+            n_values += n_embd;
             err2 += e2;
             ref2 += r2;
             maxrel = std::max(maxrel, std::sqrt(e2 / std::max(r2, 1e-30)));
@@ -120,7 +124,9 @@ int main(int argc, char** argv) {
     std::printf("%s/%s: %d experts a call, %d threads: %.1f us a call, %.1f GB/s of weights, checksum %.6g",
                 ggml_type_name((ggml_type) gt), ggml_type_name((ggml_type) dt), per_call, threads, s / calls * 1e6,
                 bytes / s / 1e9, sum);
-    if (check) std::printf("; vs ggml: rel err %.3g (max a call %.3g)", std::sqrt(err2 / std::max(ref2, 1e-30)), maxrel);
+    if (check)
+        std::printf("; vs ggml: rel err %.3g (max a call %.3g), %lld of %lld values differ in any bit",
+                    std::sqrt(err2 / std::max(ref2, 1e-30)), maxrel, n_differ, n_values);
     std::printf("\n");
-    return 0;
+    return check && n_differ > 0 ? 1 : 0;
 }

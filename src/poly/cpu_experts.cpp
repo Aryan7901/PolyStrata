@@ -125,9 +125,15 @@ struct block_q5_K {
     uint8_t qh[32];       // the fifth bit of value l of sub-block s: bit s of qh[l]
     uint8_t qs[128];      // the low four, as Q4_K's
 };
+struct block_q6_K {
+    uint8_t ql[128];      // the low four bits: values 128j + l (low nibble of ql[64j + l]) and + 64 (high), l < 64
+    uint8_t qh[64];       // the high two: of values 128j + 32i + l at bits 2i of qh[32j + l]
+    int8_t scales[16];    // a scale a 16 values
+    uint16_t d;
+};
 static_assert(sizeof(block_nvfp4) == 36 && sizeof(block_q8_0) == 34 && sizeof(block_q8_K) == 292 &&
                   sizeof(block_iq4_xs) == 136 && sizeof(block_iq4_nl) == 18 && sizeof(block_q5_0) == 22 &&
-                  sizeof(block_q4_K) == 144 && sizeof(block_q5_K) == 176,
+                  sizeof(block_q4_K) == 144 && sizeof(block_q5_K) == 176 && sizeof(block_q6_K) == 210,
               "ggml's block layouts");
 
 // NVFP4 x Q8_0 on a byte dot product (VNNI).  ggml's product (ggml_vec_dot_nvfp4_q8_0) reorders the activation's
@@ -230,6 +236,7 @@ struct Dots {
     void (*q5k_dot2)(const block_q5_K*, const block_q5_K*, const block_q8_K*, int, float*, float*);
     float (*q4k_dot1)(const block_q4_K*, const block_q8_K*, int);
     float (*q5k_dot1)(const block_q5_K*, const block_q8_K*, int);
+    float (*q6k_dot1)(const block_q6_K*, const block_q8_K*, int);
 };
 
 // compiled for these sets whatever the unit's flags (the engine is built for any x86-64), used where the CPU has them
@@ -256,6 +263,12 @@ namespace avx512_vnni {   // the same products on 256-bit AVX-512 VNNI: Zen 4, I
 #undef STRATA_DOTS_NAME
 }  // namespace avx512_vnni
 
+// Keep ggml's Q6_K product as the default. Test the down product in isolation from the other VNNI kernels.
+const bool kQ6kDots = [] {
+    const char* s = std::getenv("STRATA_CPU_Q6K");
+    return s && std::atoi(s) == 1;
+}();
+
 // The set this CPU runs, or none (ggml's products for every type).  STRATA_CPU_ISA=avxvnni | avx512vnni | none picks
 // one, where the CPU has it (avx512vnni on a CPU with both: the AVX-512 build, for testing it).
 const Dots* dots() {
@@ -270,8 +283,9 @@ const Dots* dots() {
         if (want && std::strcmp(want, "none") == 0) pick = nullptr;
         else if (want && std::strcmp(want, "avx512vnni") == 0) pick = v512 ? &avx512_vnni::kDots : nullptr;
         else if (want && std::strcmp(want, "avxvnni") == 0) pick = v256 ? &avx_vnni::kDots : nullptr;
-        std::fprintf(stderr, "strata-poly: CPU experts: %s byte dot products for NVFP4, IQ4_XS, IQ4_NL, Q5_0, Q4_K and Q5_K%s\n",
-                     pick ? pick->name : "no", pick ? "" : " (ggml's products)");
+        std::fprintf(stderr, "strata-poly: CPU experts: %s byte dot products for NVFP4, IQ4_XS, IQ4_NL, Q5_0, Q4_K and Q5_K%s%s\n",
+                     pick ? pick->name : "no", pick && kQ6kDots ? " (Q6_K down enabled)" : "",
+                     pick ? "" : " (ggml's products)");
         return pick;
     }();
     return d;
@@ -469,9 +483,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 #if defined(STRATA_CPU_DOTS)
     // This file's products (cpu_dots.inc), where the CPU has a byte dot product: each token's activation made ready
     // once (Ready, ReadyK4), gate's and up's rows multiplied two at a time; the down rows against each expert's
-    // ready h (Ready, Ready32).  Q4_K and Q5_K read ggml's Q8_K activation as it is.  Others: ggml's.
+    // ready h (Ready, Ready32).  Q4_K, Q5_K and Q6_K read ggml's Q8_K activation as it is (Q6_K: down only).
+    // Others: ggml's.
     const Dots* const dk = g_use_ggml.load(std::memory_order_relaxed) ? nullptr : dots();
-    enum { kGgml, kFp4, kIq4xs, kIq4nl, kQ50, kQ4k, kQ5k };
+    enum { kGgml, kFp4, kIq4xs, kIq4nl, kQ50, kQ4k, kQ5k, kQ6k };
     const bool k_gu = tg->vec_dot_type == GGML_TYPE_Q8_K && n_embd % 256 == 0;
     const bool k_d = td->vec_dot_type == GGML_TYPE_Q8_K && n_ff % 256 == 0;
     const bool same_gu = gu_type == u_type;
@@ -484,6 +499,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const int d_k = !dk ? kGgml
                     : d_type == GGML_TYPE_Q4_K && k_d ? kQ4k
                     : d_type == GGML_TYPE_Q5_K && k_d ? kQ5k
+                    : d_type == GGML_TYPE_Q6_K && k_d && kQ6kDots ? kQ6k
                     : td->vec_dot_type != GGML_TYPE_Q8_0 ? kGgml
                     : d_type == GGML_TYPE_NVFP4 && n_ff % 64 == 0 ? kFp4
                     : d_type == GGML_TYPE_IQ4_NL && n_ff % 64 == 0 ? kIq4nl
@@ -672,6 +688,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     }
                     if (d_k == kQ5k) {
                         s[byp[i]] = dk->q5k_dot1((const block_q5_K*) down,
+                                                 (const block_q8_K*) (hqp + (size_t) byp[i] * h_bytes), n_ff / 256);
+                        continue;
+                    }
+                    if (d_k == kQ6k) {
+                        s[byp[i]] = dk->q6k_dot1((const block_q6_K*) down,
                                                  (const block_q8_K*) (hqp + (size_t) byp[i] * h_bytes), n_ff / 256);
                         continue;
                     }
