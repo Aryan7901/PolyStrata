@@ -172,7 +172,7 @@ REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my 
 INKLING_THOUGHT_END = "<|end_message|>"   # Inkling's thought is a message of its own; the next message is the model's
 
 
-def closed_with(text: str, think_end: str, inkling: bool = False) -> str:
+def closed_with(text: str, think_end: str, inkling: bool = False, compact: bool = False) -> str:
     """REASONING_CLOSE or REASONING_WRAP_UP for a model whose thinking ends with think_end (OutputParser).  Gemma 4
     ends it with <channel|>, its answer right after: a </think> there is text inside the thought, and the model
     thought on until max_tokens (Discussion 60).  Inkling 2 has no </think> either: its reasoning is a message,
@@ -181,6 +181,8 @@ def closed_with(text: str, think_end: str, inkling: bool = False) -> str:
     on, and the rest of the thought and the model's own end (as a literal </think>) reached the answer."""
     if inkling:
         return text.replace("\n" + THINK_END + "\n\n", INKLING_THOUGHT_END)
+    if compact:     # Qwen4: "</think>" and the answer right after it, as its template writes the history
+        return text.replace("\n" + THINK_END + "\n\n", THINK_END)
     return text if think_end == THINK_END else text.replace(THINK_END + "\n\n", think_end)
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
@@ -4962,7 +4964,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         opened = bool(self.think_open_ids) and ids[-len(self.think_open_ids):] == self.think_open_ids
         parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
-                              call_format=self.call_format, opened=opened)
+                              call_format=self.call_format, opened=opened,
+                              compact_think=getattr(self.template, "compact_think", False))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -5247,7 +5250,8 @@ class Service:
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
                             extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end,
-                                                                parser.ink is not None), parse_special=True)
+                                                                parser.ink is not None, parser.compact_think),
+                                                    parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -5271,7 +5275,8 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = closed_with(REASONING_WRAP_UP, parser.think_end, parser.ink is not None) + (force or "")
+                            text = closed_with(REASONING_WRAP_UP, parser.think_end, parser.ink is not None,
+                                               parser.compact_think) + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None

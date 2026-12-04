@@ -57,7 +57,18 @@ class ChatTemplate:
         # block that always renders
         source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", self.source)
         self.template = env.from_string(re.sub(r"({%-?\s*)generation(\s*-?%})", r"\1if true\2", source))
+        # the effort names the template takes, where it lists them (`reasoning_effort not in ('xhigh', 'high', ...)`)
+        m = re.search(r"reasoning_effort\s+not\s+in\s+\(([^)]*)\)", self.source)
+        self.effort_levels = tuple(re.findall(r"'([^']*)'", m.group(1))) if m else ()
         self.caps = self._detect_caps()
+        # Qwen4's compact reasoning: "<think>" + reasoning + "</think>" + answer, with no line breaks around them (as
+        # llama.cpp's qwen3-coder parser tells it since #33626: the prompt for no thinking ends in "<think></think>").
+        # The answer can follow </think> at once, so every </think> ends the reasoning (OutputParser compact_think).
+        try:
+            off = self.render([{"role": "user", "content": "x"}], add_generation_prompt=True, enable_thinking=False)
+        except Exception:                               # noqa: BLE001 - a template that cannot render without thinking
+            off = ""
+        self.compact_think = off.endswith("<think></think>")
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -67,6 +78,13 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        effort = kwargs.get("reasoning_effort")
+        if isinstance(effort, str):
+            if "high" in self.effort_levels:            # Qwen4: xhigh, high (its default), low, off
+                if effort == "medium":
+                    kwargs = {**kwargs, "reasoning_effort": "high"}
+            elif effort == "high":                      # the others: high is their xhigh
+                kwargs = {**kwargs, "reasoning_effort": "xhigh"}
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -134,10 +152,12 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 
-# Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
-# enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
+# Thinking levels.  Flash-Next's template knows low, medium and xhigh (its default; "high" means xhigh), and
+# enable_thinking=false for none.  Clients spell these many ways; everything maps onto low, medium, high and xhigh, and
+# ChatTemplate.render() fits those to the template: Qwen4's has a "high" of its own (its default), the others read
+# "high" as xhigh, as this table used to send it.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 def effort_kwargs(value) -> dict:
@@ -1271,7 +1291,8 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, call_format: str = "function", opened: bool = False):
+                 recover: bool = False, call_format: str = "function", opened: bool = False,
+                 compact_think: bool = False):
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -1297,7 +1318,9 @@ class OutputParser:
         self.ink = InklingText() if call_format == "inkling" else None
         # #537 tells a quoted </think> by the line break the end has after it.  GLM's and Gemma's answers follow
         # their end tag at once ('say "Paris."</think>Paris'), so there every end tag ends the reasoning
-        self.quotes_end = call_format == "function"
+        # Qwen4's compact reasoning (ChatTemplate.compact_think) has no line break after its end either.
+        self.quotes_end = call_format == "function" and not compact_think
+        self.compact_think = compact_think
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
