@@ -576,6 +576,9 @@ protected:
     virtual int file_layer(int il) const { return il; }
     /// Called once the weights and the expert cache are loaded, before the CPU's workers start (Inkling's INK_IGPU).
     virtual void after_load() {}
+    /// A call of n tokens from pos() is about to go through the layers (run(): tok_ holds its tokens).  Qwen4 starts
+    /// the reads of its n-gram rows here, so that they come in while the first layer runs.
+    virtual void call_start(int n) { (void) n; }
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
     virtual const Names* tensor_alias(const char* name) const { (void) name; return nullptr; }
     virtual const Names* meta_alias(const char* key) const { (void) key; return nullptr; }

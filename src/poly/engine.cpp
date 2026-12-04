@@ -5018,6 +5018,7 @@ void Engine::run(const int32_t* tokens, int n) {
         follow(n < kStageRows ? n : 0);
     }
     tok_ = tokens;
+    call_start(n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     const float scale = embed_scale();
     if (pass_) {   // a later card: the card before it left the rows

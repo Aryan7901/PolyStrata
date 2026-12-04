@@ -6,6 +6,7 @@
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/ngram/ple_reader.hpp"
 
 #include "ggml.h"
 
@@ -212,9 +213,10 @@ void Qwen4::load_layer(int il) {
         B.ple_conv = f32("ple_conv1d.weight", ple_taps_, hcw);
         ++n_ple_;
     }
-    // A recurrent layer's launches are the same for every token; the attention's pick rows by the position on the
-    // host, and the PLE layer reads rows the host gathers: those launch as they go.
-    L.fixed = B.gdn && !B.ple;
+    // A layer's launches are the same for every token (the attention's read the position on the card, and are
+    // recorded again for each size of the context, head_key()), but the PLE layer's, which read the rows the host
+    // gathers: those launch as they go.
+    L.fixed = !B.ple;
     load_moe(il);
     B.sh_gate_inp = f32("ffn_gate_inp_shexp.weight", n_embd_);
     if (il == n_layer_ - 1) {   // the output's mixer, the model's output norm
@@ -359,15 +361,55 @@ void Qwen4::hc_mix(const Hc& h, const float* r, float* out, float* inject, int n
 // The token the n-gram hash reads at a row: a picture's row hashes as the image token.
 int32_t Qwen4::ple_token(int64_t row) const { return toks_[(size_t) row]; }
 
-// Layer 1's n-gram embedding: each token's ple_heads rows of the table, by a hash of it and the tokens before it
-// (llm_graph_input_qwen4exp_ple::set_input), gathered on the host; then the gate of each stream and the causal
-// convolution over the gated values, both added to the streams (build_ple).
-void Qwen4::ple(Block& B, int n) {
-    if (!tok_) throw std::logic_error("the PLE layer needs the call's tokens");
-    for (int t = 0; t < n; ++t) toks_[(size_t) (pos_ + t)] = image_at(pos_ + t) ? ple_img_ : tok_[t];
+Qwen4::Qwen4() = default;
+Qwen4::~Qwen4() = default;
+
+// The n-gram table through O_DIRECT reads into a row cache (PleReader) unless Q4_PLE_IO=mmap.  Its 72-byte rows lie
+// on random pages: read through the mapping, a session's pages took 0.4-4 GB of page cache (the CPU's experts' room)
+// where the rows themselves are 7-86 MB.  The SSD is kept awake while rows are asked for: after a few ms idle its
+// first read took 0.4-2 ms.
+void Qwen4::after_load() {
+    if (!ple_tab_) return;
+    if (const char* io = std::getenv("Q4_PLE_IO"); io && std::strcmp(io, "mmap") == 0) {
+        std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table is read through the mapping (Q4_PLE_IO=mmap)\n");
+        return;
+    }
+    const auto views = gg_->views();
+    const auto& paths = gg_->paths();
+    size_t f = views.size();
+    for (size_t i = 0; i < views.size(); ++i)
+        if (views[i].first && ple_tab_ >= views[i].first && ple_tab_ < views[i].first + views[i].second) f = i;
+    if (f == views.size()) {
+        std::fprintf(stderr, "strata-poly: qwen4exp: the n-gram table's file is not found; read through the mapping\n");
+        return;
+    }
+    uint64_t cache_rows = uint64_t(4) << 20;
+    if (const char* v = std::getenv("Q4_PLE_CACHE_ROWS")) cache_rows = std::strtoull(v, nullptr, 10);
+    auto rd = std::make_unique<strata::ngram::PleReader>();
+    std::string err;
+    if (!rd->open(paths[f], (uint64_t) (ple_tab_ - views[f].first), ple_rows_, 256, cache_rows, err, true,
+                  (uint32_t) ple_row_)) {
+        std::fprintf(stderr, "strata-poly: qwen4exp: %s; the n-gram table is read through the mapping\n", err.c_str());
+        return;
+    }
+    rd->set_keepalive(3.0, 2.0);
+    ple_io_ = std::move(rd);
+    for (PleRead& r : ple_reads_) {
+        r.rows.resize((size_t) rows_ * ple_heads_);
+        r.raw.resize((size_t) rows_ * ple_heads_ * ple_row_);
+    }
+    std::fprintf(stderr, "strata-poly: qwen4exp: n-gram rows read with O_DIRECT into a cache of %llu rows (%.0f MiB)\n",
+                 (unsigned long long) cache_rows, (double) cache_rows * (double) ple_row_ / 1048576.0);
+}
+
+// The table rows of n tokens from `pos` (ple_heads_ a token): the hash of llm_graph_input_qwen4exp_ple::set_input
+// over each token and the ngram_ - 1 before it, an EOS in the window (or no token there) cutting it.  The tokens go
+// into toks_ first: a later call's hash reads them.
+void Qwen4::ple_hash(int64_t pos, const int32_t* tokens, int n, int32_t* rows) {
+    for (int t = 0; t < n; ++t) toks_[(size_t) (pos + t)] = image_at(pos + t) ? ple_img_ : tokens[t];
     const int n_prev = ngram_ - 1;
     for (int t = 0; t < n; ++t) {
-        const int64_t p = pos_ + t;
+        const int64_t p = pos + t;
         int64_t ctx[8];
         ctx[0] = toks_[(size_t) p];
         bool cut = false;
@@ -383,18 +425,79 @@ void Qwen4::ple(Block& B, int n) {
             const int base = (g - 2) * per_gram_;
             for (int k = 0; k < per_gram_; ++k) {
                 const int h = base + k;
-                ple_idx_[(size_t) t * ple_heads_ + h] = (int32_t) (mixed % ple_voc_[(size_t) h] + ple_off_[(size_t) h]);
+                rows[(size_t) t * ple_heads_ + h] = (int32_t) (mixed % ple_voc_[(size_t) h] + ple_off_[(size_t) h]);
             }
         }
     }
-    // the rows, as floats, into the pinned buffer once the card has read the last call's out of it
-    ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
+}
+
+// The rows of n tokens from `pos` asked of the reader now, to be gathered when their layer runs (ple_gather()).
+// A buffer still being read into is waited for first: its reads write into it.
+void Qwen4::ple_issue(int64_t pos, const int32_t* tokens, int n) {
+    if (!ple_io_ || n > rows_) return;
+    PleRead& r = ple_reads_[ple_next_];
+    ple_next_ ^= 1;
+    if (r.ticket) {
+        std::string err;
+        ple_io_->collect(strata::ngram::PleReader::Ticket{r.ticket}, err);
+    }
+    ple_hash(pos, tokens, n, (int32_t*) r.rows.data());
+    r.pos = pos;
+    r.n = n;
+    r.ticket = ple_io_->issue(r.rows.data(), (size_t) n * ple_heads_, r.raw.data()).id;
+}
+
+void Qwen4::call_start(int n) {
+    if (ple_layer_ >= 0 && tok_ && runs(ple_layer_)) ple_issue(pos_, tok_, n);
+}
+
+// The call's rows as floats into h_emb_ (pinned), once the card has read the last call's out of it.  A read that
+// holds them (a window's, whose halves take its rows in turn) is used where it lies.
+void Qwen4::ple_gather(int n) {
     const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) ple_type_)->to_float;
     const size_t row_f = (size_t) ple_heads_ * ple_dim_;
+    if (ple_io_) {
+        PleRead* r = nullptr;
+        for (PleRead& c : ple_reads_)
+            if (c.pos >= 0 && c.pos <= pos_ && pos_ + n <= c.pos + c.n) r = &c;
+        if (!r) {   // not asked for yet: a read()'s first call, or a call that did not go through run()
+            ple_issue(pos_, tok_, n);
+            r = &ple_reads_[ple_next_ ^ 1];
+        }
+        const size_t skip = (size_t) (pos_ - r->pos) * ple_heads_;
+        if (r->ticket) {
+            std::string err;
+            const strata::ngram::PleReader::Ticket t{r->ticket};
+            r->ticket = 0;
+            if (!ple_io_->collect(t, err)) throw std::runtime_error("the n-gram table: " + err);
+        }
+        ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
+        for (size_t i = 0; i < (size_t) n * ple_heads_; ++i)
+            to_float(r->raw.data() + (skip + i) * ple_row_, h_emb_ + i * ple_dim_, ple_dim_);
+        // during a read of several calls the next call's rows are asked for now, while this call runs
+        if (read_at_ >= 0 && pos_ + n == r->pos + r->n)
+            for (const Call& c : calls_)
+                if (read_at_ + c.at == pos_ + n) {
+                    ple_issue(pos_ + n, tok_ + n, c.m);
+                    break;
+                }
+        return;
+    }
+    ple_hash(pos_, tok_, n, ple_idx_.data());
+    ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
     for (int t = 0; t < n; ++t)
         for (int h = 0; h < ple_heads_; ++h)
             to_float(ple_tab_ + (size_t) ple_idx_[(size_t) t * ple_heads_ + h] * ple_row_,
                      h_emb_ + (size_t) t * row_f + (size_t) h * ple_dim_, ple_dim_);
+}
+
+// Layer 1's n-gram embedding: each token's ple_heads rows of the table, by a hash of it and the tokens before it
+// (llm_graph_input_qwen4exp_ple::set_input), gathered on the host; then the gate of each stream and the causal
+// convolution over the gated values, both added to the streams (build_ple).
+void Qwen4::ple(Block& B, int n) {
+    if (!tok_) throw std::logic_error("the PLE layer needs the call's tokens");
+    ple_gather(n);
+    const size_t row_f = (size_t) ple_heads_ * ple_dim_;
     ck(cudaMemcpyAsync(emb_, h_emb_, (size_t) n * row_f * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
        "the n-gram rows");
     ck(cudaEventRecord((cudaEvent_t) ev_emb_, cs(st_)), "the n-gram rows");
@@ -425,29 +528,47 @@ void Qwen4::gdn(Block& B, int n) {
 
 // The rows n tokens from position `pos` leave in an attention layer's caches: each head group's key, normed and
 // turned by the position, and its value.  xn_ and xq_ hold the layer's input.
-void Qwen4::attn_store(Block& B, int64_t pos, int n) {
+void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
     lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_);
+    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
+                   nullptr, nullptr, sections_, at ? at + 1 : nullptr);
     lin(B.wv, xn_, v_, n, xq_);
-    if (q8()) {
-        store_q8(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, pos, n, st_);
-        store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, pos, n, st_);
+    const int w = n_kv_ * head_dim_;
+    if (q8() && at) {
+        store_q8_at(k_, B.k_codes, B.k_scales, w, at, n, 0, st_);
+        store_q8_at(v_, B.v_codes, B.v_scales, w, at, n, 0, st_);
+    } else if (q8()) {
+        store_q8(k_, B.k_codes, B.k_scales, w, pos, n, st_);
+        store_q8(v_, B.v_codes, B.v_scales, w, pos, n, st_);
+    } else if (at) {
+        store_f16_at(k_, B.keys, w, at, n, 0, st_);
+        store_f16_at(v_, B.vals, w, at, n, 0, st_);
     } else {
-        store_f16(k_, B.keys, n_kv_ * head_dim_, pos, n, st_);
-        store_f16(v_, B.vals, n_kv_ * head_dim_, pos, n, st_);
+        store_f16(k_, B.keys, w, pos, n, st_);
+        store_f16(v_, B.vals, w, pos, n, st_);
     }
 }
 
 // The indexer's raw keys into the ring, and the keys of the blocks of kpool cells the tokens complete.
-void Qwen4::qsa_store(Block& B, int64_t pos, int n) {
+void Qwen4::qsa_store(Block& B, int64_t pos, int n, const long long* at) {
     lin(B.ik, xn_, ikr_, n);
-    q4_idx_store(ikr_, B.ring, ring_, idx_dim_, pos, nullptr, n, st_);
-    q4_idx_pool(B.ring, ring_, B.pool, fp(B.ik_norm), idx_dim_, kpool_, n_rot_, theta_scale_, rms_eps_, pos, nullptr,
-                n, st_);
+    q4_idx_store(ikr_, B.ring, ring_, idx_dim_, pos, at, n, st_);
+    q4_idx_pool(B.ring, ring_, B.pool, fp(B.ik_norm), idx_dim_, kpool_, n_rot_, theta_scale_, rms_eps_, pos, at, n,
+                st_);
+}
+
+// Of n tokens from position pos, how many attend to every row (dense_last_ and before).
+int Qwen4::dense_rows(int64_t pos, int n) const { return (int) std::clamp<int64_t>(dense_last_ - pos + 1, 0, n); }
+
+// The recordings of an attention layer's head: by the rows they are sized for, and by how many of the call's
+// tokens attend to every row.
+int Qwen4::head_key(int il, int n) const {
+    if (blocks_[(size_t) il].gdn) return 0;
+    return room_key(n) * 16 + dense_rows(pos_, n);
 }
 
 // Tokens [0, n) of the call, whose QSA attention is causal attention over every row up to their own.
-void Qwen4::dense_attend(Block& B, int64_t pos, int n) {
+void Qwen4::dense_attend(Block& B, int64_t pos, int n, const long long* at) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8c = q8();
     const Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
@@ -460,47 +581,54 @@ void Qwen4::dense_attend(Block& B, int64_t pos, int n) {
         attend_batch(blas_, q_, q8c ? nullptr : B.keys, q8c ? nullptr : B.vals, pos, n, score_, score_floats, awork_,
                      att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false, kq, vq, kw, vw, q8c ? work_halves_ : 0);
     } else {
+        // a recorded launch is sized for the rows the dense tokens can attend to
+        const int room_rows = at ? std::min(room(n), dense_last_ + 1) : 0;
         attend(q_, q8c ? nullptr : B.keys, q8c ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
-               n_kv_, scale, st_, 0, 0, false, nullptr, 0, 0, kq, vq);
+               n_kv_, scale, st_, 0, 0, false, at, room_rows, 0, kq, vq);
     }
 }
 
 // Tokens [first, first + n) of the call, past dense_last_: each attends to the kpool rows of the idx_top_k / kpool
 // blocks its indexer scores highest, and to the rows of its own incomplete block.
-void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n) {
+void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long long* at) {
     const int64_t p0 = pos + first;
+    const long long* a0 = at ? at + 2 * first : nullptr;   // at_ holds a (position, turn) pair a token
     const size_t hq = (size_t) n_head_ * head_dim_, iw = (size_t) idx_heads_ * idx_dim_;
     const int n_top = idx_top_k_ / kpool_;
     lin(B.iq, xn_ + (size_t) first * n_embd_, iqr_, n);
     head_norm_rope(iqr_, idx_dim_, fp(B.iq_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, p0, n, rms_eps_,
-                   st_);
+                   st_, nullptr, nullptr, sections_, a0 ? a0 + 1 : nullptr);
     const float iscale = 1.f / std::sqrt((float) idx_dim_);
+    if (a0 && n > score_rows_) throw std::logic_error("qwen4exp: a recorded call has more tokens than the scores hold");
     for (int t = 0, c; t < n; t += c) {
         c = std::min(score_rows_, n - t);
         q4_idx_score(iq_ + (size_t) t * iw, B.pool, iscore_, score_stride_, idx_dim_, idx_heads_, kpool_, iscale, p0 + t,
-                     c, st_);
-        idx_select(iscore_, score_stride_, sel_ + (size_t) t * sel_stride_, sel_stride_, n_top, kpool_, p0 + t, c, st_);
+                     c, st_, a0, a0 ? room(n) / kpool_ + 1 : 0);
+        idx_select(iscore_, score_stride_, sel_ + (size_t) t * sel_stride_, sel_stride_, n_top, kpool_, p0 + t, c, st_,
+                   a0);
     }
     const bool q8c = q8();
     const Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
     const Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
     const int splits = n <= kSplitTokens ? kSplits : 1;
     q4_sel_attend(q_ + (size_t) first * hq, B.keys, B.vals, kq, vq, sel_, sel_stride_, n_top, kpool_, p0, n, part_,
-                  splits, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_, 1.f / std::sqrt((float) head_dim_), st_);
+                  splits, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_, 1.f / std::sqrt((float) head_dim_), st_,
+                  a0);
 }
 
 void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
+    const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the positions from the card
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_,
-                   st_);
-    attn_store(B, pos, n);
-    qsa_store(B, pos, n);
+                   st_, nullptr, nullptr, sections_, at ? at + 1 : nullptr);
+    attn_store(B, pos, n, at);
+    qsa_store(B, pos, n, at);
     // While a token's blocks all fit in the budget, every one is picked and its attention is plain causal
     // attention: up to dense_last_, so a call's tokens are dense first and sparse after.
-    const int dense = (int) std::clamp<int64_t>(dense_last_ - pos + 1, 0, n);
-    if (dense > 0) dense_attend(B, pos, dense);
-    if (dense < n) sparse_attend(B, pos, dense, n - dense);
+    const int dense = dense_rows(pos, n);
+    if (dense > 0) dense_attend(B, pos, dense, at);
+    if (dense < n) sparse_attend(B, pos, dense, n - dense, at);
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -555,6 +683,28 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
     }
     const float denom = std::max(sum, kMinWeightSum);
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+}
+
+// The routers' F32 values are all BF16 ones (checked at upload, kExactBF16): they go to the card as BF16, the same
+// values in half the bytes, and a few tokens' scores come from ink_gemv_bf16(), a prompt batch's from the matrix
+// widened again (Inkling 2's way).  Q4_ROUTER_BF16=0: the F32 matrix through lin(), as before.
+bool Qwen4::router_bf16() const {
+    static const bool on = [] {
+        const char* e = std::getenv("Q4_ROUTER_BF16");
+        return !(e && std::atoi(e) == 0);
+    }();
+    const int rows = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
+    return on && (rows <= 8 || rows >= kStageRows);
+}
+
+void Qwen4::router_scores(const Layer& L, int n) {
+    const Dev& w = L.gate_inp;
+    if (w.type != kTypeBF16) return lin(w, xn_, rl_, n, xq_);
+    if (n < kStageRows && ink_gemv_bf16((const uint16_t*) w.p, xn_, rl_, w.n_in, w.n_out, n, st_)) return;
+    const size_t count = (size_t) w.n_in * (size_t) w.n_out;
+    if (!wf_ || count > bf16_max_) throw std::logic_error("a BF16 router without room to widen it");
+    bf16_to_f32((const uint16_t*) w.p, wf_, count, st_);
+    gemm_f32_blas(blas_, wf_, xn_, rl_, w.n_in, w.n_out, n);
 }
 
 bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {

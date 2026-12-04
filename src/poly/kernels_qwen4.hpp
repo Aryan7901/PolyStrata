@@ -52,15 +52,18 @@ void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const floa
                  float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream);
 /// score[t][b] = scale * sum_h relu(q[t][h] . pool[b]) for the blocks b complete at token t ((pos + t + 1) / kpool of
 /// them); a token's scores start score_stride apart.  q: n_head * dim a token, dim 128.
+/// With `at` (a recorded launch) the first token's position is what the card holds there, and the launch covers
+/// max_pools blocks.
 void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_stride, int dim, int n_head,
-                  int kpool, float scale, int64_t pos, int rows, void* stream);
+                  int kpool, float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                  int max_pools = 0);
 /// Attention of `rows` tokens over the cache rows each one picked: token t's list is sel[t * sel_stride ...], n_top *
 /// kpool rows and then the (pos + t + 1) % kpool rows of its own incomplete block.  The caches are fp16 (kc, vc) or
 /// q8_0 (kq, vq codes not null), kv_heads * dim values a row; any row may be read.  part: scratch of rows * n_head *
 /// splits * (dim + 2) floats when splits > 1.  out: n_head * dim a token.
 void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                    int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
-                   int dim, int n_head, int kv_heads, float scale, void* stream);
+                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at = nullptr);
 size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim);
 
 }  // namespace strata::poly

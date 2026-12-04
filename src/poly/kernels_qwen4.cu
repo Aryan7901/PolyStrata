@@ -246,7 +246,9 @@ constexpr int SCORE_TOK = 8, SCORE_POOLS = 32, SCORE_DIM = 128, SCORE_HEADS = 4;
 // the key in order, then the heads in order, as llama.cpp's lightning-indexer tile kernel sums them.
 __global__ void __launch_bounds__(256) idx_score_kernel(const float* __restrict__ q, const half* __restrict__ pool,
                                                         float* __restrict__ score, int score_stride, int kpool,
-                                                        float scale, long long pos, int rows) {
+                                                        float scale, long long pos, int rows,
+                                                        const long long* __restrict__ at) {
+    if (at) pos = *at;
     __shared__ float qs[SCORE_TOK][SCORE_HEADS * SCORE_DIM];
     __shared__ float ks[SCORE_POOLS][SCORE_DIM + 1];
     const int t0 = blockIdx.y * SCORE_TOK, p0 = blockIdx.x * SCORE_POOLS;
@@ -290,7 +292,8 @@ __global__ void __launch_bounds__(256) sel_attend_kernel(const float* __restrict
                                                          const int32_t* __restrict__ sel, int sel_stride, int n_top,
                                                          int kpool, long long pos, float* __restrict__ part,
                                                          float* __restrict__ out, int n_head, int kv_heads,
-                                                         float scale) {
+                                                         float scale, const long long* __restrict__ at) {
+    if (at) pos = *at;
     constexpr int PER = ATT_DIM / WARP;
     __shared__ float kt[ATT_TILE][ATT_DIM];
     __shared__ float vt[ATT_TILE][ATT_DIM];
@@ -452,14 +455,14 @@ void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const floa
 }
 
 void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_stride, int dim, int n_head,
-                  int kpool, float scale, int64_t pos, int rows, void* stream) {
+                  int kpool, float scale, int64_t pos, int rows, void* stream, const long long* at, int max_pools) {
     if (rows <= 0) return;
     if (dim != SCORE_DIM || n_head != SCORE_HEADS)
         throw std::invalid_argument("q4_idx_score: 4 heads of 128 values only");
-    const int n_pool = int((pos + rows) / kpool);
+    const int n_pool = at ? max_pools : int((pos + rows) / kpool);
     if (n_pool <= 0) return;
     idx_score_kernel<<<dim3(grid(n_pool, SCORE_POOLS), grid(rows, SCORE_TOK)), 256, 0, cs(stream)>>>(
-        q, (const half*) pool, score, score_stride, kpool, scale, (long long) pos, rows);
+        q, (const half*) pool, score, score_stride, kpool, scale, (long long) pos, rows, at);
     ck("q4_idx_score");
 }
 
@@ -469,7 +472,7 @@ size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim) {
 
 void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                    int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
-                   int dim, int n_head, int kv_heads, float scale, void* stream) {
+                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at) {
     if (rows <= 0) return;
     if (dim != ATT_DIM || n_head % kv_heads != 0 || n_head / kv_heads > 8)
         throw std::invalid_argument("q4_sel_attend: heads of 256 values, 8 query heads a key head at most");
@@ -478,11 +481,13 @@ void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 
     if (kq.codes)
         sel_attend_kernel<true><<<g, 256, 0, cs(stream)>>>(q, nullptr, nullptr, kq.codes, (const half*) kq.scales,
                                                             vq.codes, (const half*) vq.scales, sel, sel_stride, n_top,
-                                                            kpool, (long long) pos, part, out, n_head, kv_heads, scale);
+                                                            kpool, (long long) pos, part, out, n_head, kv_heads, scale,
+                                                            at);
     else
         sel_attend_kernel<false><<<g, 256, 0, cs(stream)>>>(q, (const half*) kc, (const half*) vc, nullptr, nullptr,
                                                              nullptr, nullptr, sel, sel_stride, n_top, kpool,
-                                                             (long long) pos, part, out, n_head, kv_heads, scale);
+                                                             (long long) pos, part, out, n_head, kv_heads, scale,
+                                                             at);
     if (splits > 1) sel_combine_kernel<<<rows * n_head, ATT_DIM, 0, cs(stream)>>>(part, out, splits);
     ck("q4_sel_attend");
 }

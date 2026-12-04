@@ -11,7 +11,12 @@
 #include "engine.hpp"
 
 #include <array>
+#include <memory>
 #include <vector>
+
+namespace strata::ngram {
+class PleReader;
+}
 
 namespace strata::poly {
 
@@ -51,6 +56,11 @@ protected:
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     bool out_norm() const override { return false; }
+    int head_key(int il, int n) const override;
+    void after_load() override;
+    void call_start(int n) override;
+    bool router_bf16() const override;
+    void router_scores(const Layer& L, int n) override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
@@ -91,12 +101,20 @@ private:
     void hc_mix(const Hc& h, const float* r, float* out, float* inject, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
-    void attn_store(Block& B, int64_t pos, int n);
-    void qsa_store(Block& B, int64_t pos, int n);
-    void dense_attend(Block& B, int64_t pos, int n);
-    void sparse_attend(Block& B, int64_t pos, int first, int n);
+    void attn_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
+    void qsa_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
+    void dense_attend(Block& B, int64_t pos, int n, const long long* at = nullptr);
+    void sparse_attend(Block& B, int64_t pos, int first, int n, const long long* at = nullptr);
+    int dense_rows(int64_t pos, int n) const;
     void ple(Block& B, int n);
     int32_t ple_token(int64_t row) const;
+    void ple_hash(int64_t pos, const int32_t* tokens, int n, int32_t* rows);
+    void ple_issue(int64_t pos, const int32_t* tokens, int n);
+    void ple_gather(int n);
+public:
+    Qwen4();
+    ~Qwen4() override;
+private:
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
@@ -126,6 +144,18 @@ private:
     uint64_t ple_rows_ = 0;
     std::vector<int32_t> toks_;          ///< the bound sequence's tokens by position (PLE reads the ones before)
     std::vector<int32_t> ple_idx_;       ///< a call's table rows
+    // The table is read with O_DIRECT into a row cache of its own (PleReader), never through the mapping, whose
+    // pages would push the CPU's experts out of the page cache.  Q4_PLE_IO=mmap: the mapping, as before.
+    std::unique_ptr<strata::ngram::PleReader> ple_io_;
+    struct PleRead {                     ///< a call's rows on their way: the call, its ticket and its raw rows
+        int64_t pos = -1;
+        int n = 0;
+        uint32_t ticket = 0;
+        std::vector<uint32_t> rows;
+        std::vector<uint8_t> raw;
+    };
+    PleRead ple_reads_[2];
+    int ple_next_ = 0;                   ///< which of the two the next issue takes
 
     // device scratch
     float *xh_ = nullptr, *li_ = nullptr, *lo_ = nullptr, *gate_ = nullptr, *inj_a_ = nullptr, *inj_f_ = nullptr;

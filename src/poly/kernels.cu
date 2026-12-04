@@ -875,10 +875,10 @@ __device__ __forceinline__ int block_before(int x, int* part, int* all) {
 // of the token's pools.  The block's shared memory holds the chosen pools and then their keys, n_top each.
 __global__ void __launch_bounds__(IDX_SELECT)
     idx_select_kernel(const float* __restrict__ score, int score_stride, int32_t* __restrict__ sel, int sel_stride,
-                      int n_top, int kpool, long long pos) {
+                      int n_top, int kpool, long long pos, const long long* __restrict__ at_pos) {
     extern __shared__ uint32_t chosen[];
     __shared__ int hist[IDX_SELECT / WARP][256], part[IDX_SELECT / WARP], pick[2];
-    const long long at = pos + blockIdx.x;
+    const long long at = (at_pos ? *at_pos : pos) + blockIdx.x;
     const int n_pool = int((at + 1) / kpool);
     const float* s = score + size_t(blockIdx.x) * score_stride;
     const int lane = threadIdx.x % WARP, wid = threadIdx.x / WARP;
@@ -2982,9 +2982,9 @@ void idx_score(const float* q, const float* w, const float* pool, float* score, 
 }
 
 void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stride, int n_top, int kpool,
-                int64_t pos, int rows, void* stream) {
+                int64_t pos, int rows, void* stream, const long long* at) {
     idx_select_kernel<<<rows, IDX_SELECT, 2 * size_t(n_top) * sizeof(uint32_t), cs(stream)>>>(
-        score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos);
+        score, score_stride, sel, sel_stride, n_top, kpool, (long long) pos, at);
 }
 
 void idx_score_batch(void* blas, const float* q, const float* w, const float* pool, float* score, int score_stride,
