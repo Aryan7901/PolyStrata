@@ -125,6 +125,82 @@ __device__ __forceinline__ void store_q8_1(float xi, Q81* y, size_t i) {
     if (i % 32 == 0) y[i / 32].ds = kernels::q8_1_ds(d, sum);
 }
 
+// ---- fused decode forms (ported from upstream 316008cc7 / eb5ff835a): the same arithmetic as the kernels they
+// replace (conv4_silu_kernel, gdn_norm_kernel, gdn_gates_kernel, gdn_out_kernel<true>, mul_sigmoid_kernel,
+// swiglu_clamp_kernel, swiglu_clamp_rows_kernel) and their output's Q8_1 as native_quantize_q8_1() writes it.
+
+// conv4_silu's snapshot place (kernels.cu's snap_of)
+__device__ __forceinline__ float* snap_at(float* snap, size_t stride, unsigned snaps, int row) {
+    return row < 32 && (snaps >> row & 1u) ? snap + size_t(__popc(snaps & ((1u << row) - 1u))) * stride : nullptr;
+}
+
+// Block b < conv_heads: channel b * dim + threadIdx.x of the convolution (input x, `x_stride` floats a token), its
+// SiLU, and for a query or key head its L2 norm (queries also times 1 / sqrt(dim)), into qkv (conv_dim a token).
+// Block conv_heads: the decay and share of every token and value head from ba ([beta | alpha], 2 v_heads a token).
+__global__ void __launch_bounds__(128)
+gdn_conv_gates_kernel(const float* __restrict__ x, size_t x_stride, const float* __restrict__ ba,
+                      const float* __restrict__ w, float* __restrict__ past, float* __restrict__ qkv,
+                      float* __restrict__ decay, float* __restrict__ share, const float* __restrict__ dt,
+                      const float* __restrict__ a, int dim, int k_heads, int v_heads, int rows, float eps,
+                      float* __restrict__ snap, size_t stride, unsigned snaps) {
+    const int conv_heads = 2 * k_heads + v_heads, b = blockIdx.x;
+    if (b == conv_heads) {
+        const int n = rows * v_heads;
+        for (int at = threadIdx.x; at < n; at += blockDim.x) {
+            const int t = at / v_heads, h = at - t * v_heads;
+            const float* r = ba + size_t(t) * 2 * v_heads;
+            const float g = r[v_heads + h] + dt[h];
+            decay[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+            share[at] = sigmoidf_(r[h]);
+        }
+        return;
+    }
+    __shared__ float part[32];
+    const int channels = conv_heads * dim, c = b * dim + threadIdx.x;
+    const bool qk = b < 2 * k_heads, q = b < k_heads;
+    const float* wc = w + 4 * size_t(c);
+    float* st = past + size_t(c) * 3;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    for (int row = 0; row < rows; ++row) {
+        const float v = x[size_t(row) * x_stride + c];
+        const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        float o = y * sigmoidf_(y);
+        if (float* m = snap_at(snap, stride, snaps, row)) {
+            m += size_t(c) * 3;
+            m[0] = s0;
+            m[1] = s1;
+            m[2] = s2;
+        }
+        if (qk) {
+            const float ss = block_sum(o * o, part);
+            o = q ? o / sqrtf(ss + eps) * (1.0f / sqrtf(float(dim))) : o / sqrtf(ss + eps);
+        }
+        qkv[size_t(row) * channels + c] = o;
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+// A block a token and value head (dim threads): the output's norm, its weights and the sigmoid of z (`z_stride`
+// floats a token), in place, and its Q8_1 (n_head * dim values a token).
+__global__ void __launch_bounds__(128)
+gdn_out_q8_kernel(float* __restrict__ out, const float* __restrict__ z, size_t z_stride,
+                  const float* __restrict__ o_norm, Q81* __restrict__ outq, int dim, int n_head, float eps) {
+    __shared__ float part[32];
+    const int t = blockIdx.x / n_head, h = blockIdx.x - t * n_head;
+    const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
+    const float o = out[at];
+    const float os = block_sum(o * o, part);
+    const float gate = z[size_t(t) * z_stride + size_t(h) * dim + threadIdx.x];
+    const float y = o / sqrtf(os / float(dim) + eps) * o_norm[threadIdx.x] * sigmoidf_(gate);
+    out[at] = y;
+    store_q8_1(y, outq, at);
+}
+
 // hc_post_kernel (when x is given) then hc_norm_kernel on the stream, and the normed stream's Q8_1.  A block of 256 a
 // token's stream; n a multiple of 256.
 __global__ void hc_post_norm_q8_kernel(const float* __restrict__ x, const float* __restrict__ inject,
@@ -854,6 +930,25 @@ void q4_hc_post_norm_q8(const float* x, const float* inject, float* r, const flo
     if (n_embd % 256 != 0) throw std::invalid_argument("q4_hc_post_norm_q8: streams of a multiple of 256 values");
     hc_post_norm_q8_kernel<<<rows * hc, 256, 0, cs(stream)>>>(x, inject, r, w, y, (Q81*) yq, n_embd, hc, eps);
     ck("q4_hc_post_norm_q8");
+}
+
+void q4_gdn_conv_gates(const float* x, size_t x_stride, const float* ba, const float* w, float* past, float* qkv,
+                       float* decay, float* share, const float* dt, const float* a, int dim, int k_heads, int v_heads,
+                       int rows, float eps, void* stream, float* snap, size_t stride, unsigned snaps) {
+    if (rows <= 0) return;
+    if (dim != 128) throw std::invalid_argument("q4_gdn_conv_gates: heads of 128 values");
+    gdn_conv_gates_kernel<<<2 * k_heads + v_heads + 1, dim, 0, cs(stream)>>>(
+        x, x_stride, ba, w, past, qkv, decay, share, dt, a, dim, k_heads, v_heads, rows, eps, snap, stride,
+        snap ? snaps : 0u);
+    ck("q4_gdn_conv_gates");
+}
+
+void q4_gdn_out_q8(float* out, const float* z, size_t z_stride, const float* o_norm, void* outq, int dim, int n_head,
+                   int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (dim != 128) throw std::invalid_argument("q4_gdn_out_q8: heads of 128 values");
+    gdn_out_q8_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, z_stride, o_norm, (Q81*) outq, dim, n_head, eps);
+    ck("q4_gdn_out_q8");
 }
 
 void q4_hc_lo_q8(const float* li, float* lo, void* loq, float* inject, int lr, int extra, int hc, int rows,

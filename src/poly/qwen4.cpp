@@ -202,6 +202,7 @@ void Qwen4::load_layer(int il) {
     if (B.gdn) {
         if (has("attn_qkv_gate.weight")) {
             const Dev qkvz = mat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
+            B.wqkvz = qkvz;
             B.wqkv = rows_of(qkvz, 0, conv_dim_);
             B.wz = rows_of(qkvz, conv_dim_, d_inner_);
         } else {
@@ -213,6 +214,7 @@ void Qwen4::load_layer(int il) {
         B.a = f32("ssm_a", v_heads_);   // -exp(A_log), as llama.cpp's converter stores it
         if (has("ssm_beta_alpha.weight")) {
             const Dev ba = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
+            B.wba = ba;
             B.beta = rows_of(ba, 0, v_heads_);
             B.alpha = rows_of(ba, v_heads_, v_heads_);
         } else {
@@ -359,6 +361,13 @@ void Qwen4::assign_scratch() {
     inj_a_ = fbuf(n * hc_);
     inj_f_ = fbuf(n * hc_);
     if (const char* value = std::getenv("Q4_HC_FUSE")) hc_fused_ = std::atoi(value) == 1;
+    if (const char* value = std::getenv("Q4_FUSE_GDN")) fuse_gdn_ = std::atoi(value) == 1;
+    if (const char* value = std::getenv("Q4_FUSE_STATE")) fuse_state_ = std::max(0, std::atoi(value));
+    // The fused launches' scratch is sized for the few tokens they take and allocated whether they are on or not,
+    // so that switching them leaves the same room for experts (the same placement: an A/B of the same bits).
+    const size_t few = std::min<size_t>(n, kStageRows);
+    const int widest_q8 = std::max({d_inner_, n_head_ * head_dim_, n_ff_shexp_});
+    gq_ = fbuf(kernels::native_q8_1_bytes(widest_q8) * few / sizeof(float) + 1);
     if (hc_fused_) {
         xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * n / sizeof(float) + 1);
         loq_ = fbuf(kernels::native_q8_1_bytes(lr_) * n / sizeof(float) + 1);
@@ -368,7 +377,11 @@ void Qwen4::assign_scratch() {
     const size_t rec = n * (2 * (size_t) conv_dim_ + 2 * (size_t) d_inner_ + 2 * (size_t) v_heads_);
     const size_t work = rows_ >= kStageRows ? heads + heads / 2 + 1 + 3 * n * n_head_ : 0;
     const size_t att = 2 * heads + heads + 3 * kv + heads + work;
-    float* shared = fbuf(std::max(rec, att));
+    // the fused decode's own layout of the same region: qkv|z rows, the conv's output, the gated output,
+    // beta|alpha rows, decay and share
+    // (decode only, n < 16: within rec for any rows_ above 16)
+    const size_t rec_fused = std::min<size_t>(n, 16) * (2 * (size_t) conv_dim_ + 2 * (size_t) d_inner_ + 4 * (size_t) v_heads_);
+    float* shared = fbuf(std::max({rec, rec_fused, att}));
     auto at = [&](size_t& off, size_t count) {
         float* p = shared ? shared + off : nullptr;
         off += count;
@@ -381,6 +394,16 @@ void Qwen4::assign_scratch() {
     gated_ = at(o, n * d_inner_);
     alpha_ = at(o, n * v_heads_);
     beta_ = at(o, n * v_heads_);
+    {
+        o = 0;
+        const size_t m = std::min<size_t>(n, 16);
+        fpz_ = at(o, m * (conv_dim_ + d_inner_));
+        fqkv_ = at(o, m * conv_dim_);
+        fgated_ = at(o, m * d_inner_);
+        fba_ = at(o, m * 2 * v_heads_);
+        fdec_ = at(o, m * v_heads_);
+        fshr_ = at(o, m * v_heads_);
+    }
     o = 0;
     qg_ = at(o, 2 * heads);
     q_ = at(o, heads);
@@ -614,6 +637,23 @@ void Qwen4::ple(Block& B, int n) {
 // The gated delta net, as Qwen3.5's with a sigmoid output gate.
 void Qwen4::gdn(Block& B, int n) {
     if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
+    // Q4_FUSE_GDN (a few tokens): 11 launches -> 6.  The qkv|z and beta|alpha products whole, the convolution with
+    // the query/key norm and the gates in one launch, the state, and the output's norm and gate with its Q8_1 for
+    // ssm_out (ported from upstream eb5ff835a's q4_gdn_decode_fused; the same arithmetic as the launches below).
+    if (fuse_gdn_ && B.wqkvz.p && B.wba.p && s_dim_ == 128 && n < 16 && fpz_) {
+        const size_t xs = (size_t) conv_dim_ + d_inner_;
+        lin(B.wqkvz, xn_, fpz_, n, xq_);
+        lin(B.wba, xn_, fba_, n, xq_);
+        q4_gdn_conv_gates(fpz_, xs, fba_, fp(B.conv), B.past, fqkv_, fdec_, fshr_, fp(B.dt), fp(B.a), s_dim_, k_heads_,
+                          v_heads_, n, rms_eps_, st_, snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_,
+                          snap_bits_);
+        gdn_state(fqkv_, fdec_, fshr_, B.s, fgated_, s_dim_, v_heads_, k_heads_, n, st_,
+                  snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_,
+                  fuse_state_ > 0 ? fuse_state_ : 32, fuse_state_ > 0);
+        q4_gdn_out_q8(fgated_, fpz_ + conv_dim_, xs, fp(B.o_norm), gq_, s_dim_, v_heads_, n, rms_eps_, st_);
+        lin(B.wo, fgated_, ao_, n, gq_);
+        return;
+    }
     lin(B.wqkv, xn_, proj_, n, xq_);
     lin(B.wz, xn_, z_, n, xq_);
     lin(B.alpha, xn_, alpha_, n, xq_);

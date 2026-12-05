@@ -37,6 +37,19 @@ void q4_hc_lo_q8(const float* li, float* lo, void* loq, float* inject, int lr, i
 void q4_hc_mean_q8(const float* xn, const float* gate, float* out, void* outq, int n_embd, int hc, int rows,
                    void* stream);
 
+// ---- fused decode forms (ported from upstream 316008cc7 / eb5ff835a), bit for bit the launches they replace
+
+/// conv4_silu + gdn_step's query/key norm and gates in one launch: x the convolution's input (x_stride floats a
+/// token: the qkv|z projection's rows), ba [beta | alpha] (2 * v_heads a token); qkv gets conv_dim a token, decay and
+/// share v_heads a token.  Snapshots as conv4_silu's.  Heads of 128.
+void q4_gdn_conv_gates(const float* x, size_t x_stride, const float* ba, const float* w, float* past, float* qkv,
+                       float* decay, float* share, const float* dt, const float* a, int dim, int k_heads, int v_heads,
+                       int rows, float eps, void* stream, float* snap = nullptr, size_t stride = 0,
+                       unsigned snaps = 0);
+/// gdn_step's output norm and sigmoid gate (z: z_stride floats a token), in place, and the output's Q8_1 into outq.
+void q4_gdn_out_q8(float* out, const float* z, size_t z_stride, const float* o_norm, void* outq, int dim, int n_head,
+                   int rows, float eps, void* stream);
+
 // ---- the n-gram embedding (PLE)
 
 /// For each token and stream: g = <rmsnorm(key_s) * nk_s, rmsnorm(r_s) * nq_s> / sqrt(n_embd), gate =
