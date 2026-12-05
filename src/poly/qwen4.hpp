@@ -9,6 +9,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "kernels_qwen4.hpp"
 
 #include <array>
 #include <memory>
@@ -63,6 +64,7 @@ protected:
     int head_key(int il, int n) const override;
     void after_load() override;
     void call_start(int n) override;
+    void cover_host(int64_t end) override;
     bool router_bf16() const override;
     void output_logits(const float* h, float* logits, int rows) override;
     bool output_in_vram() const override { return !head_short_; }
@@ -98,6 +100,10 @@ private:
         Dev iq, ik, iq_norm, ik_norm;
         uint16_t* pool = nullptr;   ///< a block's key a kpool rows, fp16
         uint16_t* ring = nullptr;   ///< the latest ring_ rows' raw keys, fp16
+        bool host = false;          ///< --kv-host: k_codes .. v_scales are pinned host memory the card maps
+        Q4HostCache hc;             ///< --kv-host: the VRAM cache of the blocks a few tokens pick
+        int8_t *m_kc = nullptr, *m_vc = nullptr;   ///< --kv-host: VRAM mirror of the rows up to QSA's dense limit
+        uint16_t *m_ks = nullptr, *m_vs = nullptr;
         int kv_ring = 0;            ///< the draft block's: its caches hold the rows of the last kv_ring positions,
                                     ///< position p in row p % kv_ring, and pool block b's key in b % (kv_ring / kpool)
         // the n-gram embedding
@@ -129,6 +135,19 @@ public:
 private:
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
 
+    // --kv-host: a cache's rows in pinned host memory at one address range the card maps.  The range is reserved for
+    // the whole context and pinned a piece at a time as the conversation grows (cover_host()).
+    struct HostKv {
+        uint8_t* base = nullptr;
+        size_t row = 0;        ///< bytes a position
+        size_t reserved = 0;   ///< bytes of address range
+        size_t pinned = 0;     ///< bytes registered with the card from base on
+    };
+    std::vector<HostKv> host_kv_;
+    size_t host_next_ = 0;   ///< alloc_caches(): the next of host_kv_ it hands out
+    bool host_zc_ = false;   ///< Q4_HOST_ZC=1: every read straight from host memory (no VRAM block cache)
+    void* host_kv_alloc(size_t row);
+    size_t host_kv_bytes() const;
     std::vector<Block> blocks_;   ///< one a layer of layers_
     Hc out_hc_;                   ///< the output's mixer, which is its norm
     int hc_ = 4, lr_ = 0;

@@ -1332,6 +1332,7 @@ void Engine::cover(int64_t end) {
         return;
     }
 #endif
+    cover_host(end);
     kv_reach_ = std::max(kv_reach_, end);
     if (kv_.empty() || end <= kv_rows_) return;
     const int64_t rows = kv_rows_for(end);

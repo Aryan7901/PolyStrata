@@ -127,6 +127,9 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    bool kv_host = false;         ///< qwen4exp (--kv-host): the trunk's QSA attention caches live in pinned host RAM,
+                                  ///< mapped for the card, which reads the rows QSA's own indexer picks over the bus;
+                                  ///< the indexer's pooled keys stay in VRAM.  Same caches, same kernels: exact.
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -581,6 +584,8 @@ protected:
     /// A call of n tokens from pos() is about to go through the layers (run(): tok_ holds its tokens).  Qwen4 starts
     /// the reads of its n-gram rows here, so that they come in while the first layer runs.
     virtual void call_start(int n) { (void) n; }
+    /// The caches an architecture keeps outside VRAM, for the rows below `end` (cover()).
+    virtual void cover_host(int64_t end) { (void) end; }
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
     virtual const Names* tensor_alias(const char* name) const { (void) name; return nullptr; }
     virtual const Names* meta_alias(const char* key) const { (void) key; return nullptr; }

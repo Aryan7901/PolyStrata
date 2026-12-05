@@ -116,6 +116,34 @@ bool q4_sel_attend_tiles(const float* q, const uint16_t* kc, const uint16_t* vc,
                          size_t mask_bytes, int32_t* list, int* count, float* out, int dim, int n_head, int kv_heads,
                          float scale, void* stream);
 size_t q4_tile_mask_bytes(int rows, int max_context, int kpool);
+
+// ---- --kv-host: the attention caches in pinned host memory, and a VRAM cache of the blocks QSA picks
+
+/// A layer's VRAM cache of whole blocks of kpool rows, by block: `slots` blocks (each kept until a call picks
+/// `slots` others) and `tails` more, one a token of a call for the rows of its own incomplete block.  Its rows are
+/// Q8_0 as the host cache's (kc/ks, vc/vs: (slots + tails) * kpool rows).  slot_of: a block's slot or -1, one a block
+/// of the context; want: a block's last call that missed it; owner/stamp: a slot's block and last call; ctr: the
+/// call count, the call's misses, the clock hand; misses: a call's missed blocks.
+struct Q4HostCache {
+    int32_t *slot_of = nullptr, *want = nullptr, *owner = nullptr, *stamp = nullptr, *misses = nullptr;
+    uint32_t* ctr = nullptr;
+    int8_t *kc = nullptr, *vc = nullptr;
+    uint16_t *ks = nullptr, *vs = nullptr;
+    int slots = 0, tails = 0;
+};
+/// The cached blocks that hold any of the rows [pos, pos + rows) (at: the first from the card) forgotten: the host
+/// cache's rows there are being written.
+void q4_hc_invalidate(const Q4HostCache& c, int kpool, int64_t pos, const long long* at, int rows, void* stream);
+/// Every block of `rows` tokens' picks (sel, as idx_select() lists them) brought into the VRAM cache from the host
+/// cache (hk, hv: row_n values a row), and the lists rewritten as rows of the VRAM cache, in the same order: a token
+/// then reads the same values from c's caches that it read from the host's.  Needs rows <= c.tails and
+/// rows * n_top <= c.slots.
+void q4_hc_resolve(const Q4HostCache& c, int32_t* sel, int sel_stride, int n_top, int kpool, int64_t pos,
+                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream);
+/// Rows [pos, pos + rows) of the host cache that are below `mrows`, copied to the same rows of the VRAM mirror m
+/// (the rows every token up to QSA's dense limit attends to).
+void q4_hc_mirror(Kvq8 hk, Kvq8 hv, int8_t* mkc, uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, int64_t pos,
+                  const long long* at, int rows, int mrows, void* stream);
 int q4_tile_list_stride(int n_top);
 int q4_tile_tokens();
 

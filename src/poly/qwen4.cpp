@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <sys/mman.h>
+
 namespace strata::poly {
 namespace {
 
@@ -298,6 +300,7 @@ void Qwen4::alloc_caches() {
         mtp_window_ = std::max(mtp_window_ / kpool_ * kpool_, idx_top_k_);
         if ((int64_t) mtp_window_ + kRingSlack >= opt_.max_context) mtp_window_ = 0;
     }
+    host_next_ = 0;
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
@@ -315,11 +318,47 @@ void Qwen4::alloc_caches() {
         }
         B.kv_ring = il == n_layer_ && mtp_window_ > 0 ? mtp_window_ + kRingSlack : 0;
         const size_t R = (size_t) B.kv_ring;
+        B.host = opt_.kv_host && il < n_layer_;
+        if (B.host && !q8()) throw std::runtime_error("--kv-host takes --kv q8_0");
         // a cache of a row a position, or the ring's rows
         const auto cache = [&](size_t bytes, int per) {
             return R ? seq_alloc(R / (size_t) per * bytes, "the draft block's ring") : kv_alloc(bytes, per);
         };
-        if (q8()) {
+        if (B.host) {   // --kv-host: the rows in pinned host memory, the indexer's keys in VRAM below
+            B.k_codes = (int8_t*) host_kv_alloc(row);
+            B.k_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
+            B.v_codes = (int8_t*) host_kv_alloc(row);
+            B.v_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
+            if (!B.hc.slot_of) {   // the VRAM cache and mirror, once: they are the engine's, not a sequence's
+                if (dense_last_ >= opt_.max_context) throw std::runtime_error("--kv-host does not take Q4_DENSE=1");
+                const char* sv = std::getenv("Q4_HOST_SLOTS");
+                Q4HostCache& c = B.hc;
+                c.tails = std::max(8, opt_.window);
+                c.slots = std::max(sv ? std::atoi(sv) : 8192, c.tails * (idx_top_k_ / kpool_));
+                const size_t nb = (size_t) opt_.max_context / kpool_ + 1, cells = (size_t) (c.slots + c.tails) * kpool_;
+                const auto ints = [&](size_t n, int v) {
+                    int32_t* p = (int32_t*) dmalloc(n * sizeof(int32_t), "--kv-host block cache");
+                    ck(cudaMemset(p, v, n * sizeof(int32_t)), "--kv-host block cache");
+                    return p;
+                };
+                c.slot_of = ints(nb, -1);
+                c.want = ints(nb, -1);
+                c.owner = ints((size_t) c.slots, -1);
+                c.stamp = ints((size_t) c.slots, 0);
+                c.misses = ints((size_t) c.tails * (idx_top_k_ / kpool_), 0);
+                c.ctr = (uint32_t*) ints(4, 0);
+                c.kc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
+                c.vc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
+                c.ks = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
+                c.vs = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
+                const size_t m = (size_t) dense_last_ + 1;
+                B.m_kc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
+                B.m_vc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
+                B.m_ks = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
+                B.m_vs = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
+                if (const char* zc = std::getenv("Q4_HOST_ZC")) host_zc_ = std::atoi(zc) == 1;
+            }
+        } else if (q8()) {
             B.k_codes = (int8_t*) cache(row, 1);
             B.k_scales = (uint16_t*) cache(row / 32 * sizeof(uint16_t), 1);
             B.v_codes = (int8_t*) cache(row, 1);
@@ -332,6 +371,13 @@ void Qwen4::alloc_caches() {
         B.ring = ring;
         ring += ring_n;
     }
+    if (opt_.kv_host && opt_.batch > 0) throw std::runtime_error("--kv-host takes one sequence (no --batch)");
+    if (opt_.kv_host && host_next_ == host_kv_.size() && !host_kv_.empty() && again_ == SIZE_MAX)
+        std::fprintf(stderr, "strata-poly: qwen4exp: --kv-host: %d QSA layers' q8_0 K/V in pinned host RAM (%.2f GiB "
+                     "at %d tokens, pinned as the conversation grows); the indexer's keys in VRAM; VRAM block cache %d blocks a layer%s\n",
+                     (int) host_kv_.size() / 4, host_kv_bytes() / 1073741824.0, opt_.max_context,
+                     [&] { for (const Block& b : blocks_) if (b.hc.slots) return b.hc.slots; return 0; }(),
+                     host_zc_ ? " (Q4_HOST_ZC=1: not used)" : "");
     if (mtp_window_ > 0)
         std::fprintf(stderr, "strata-poly: qwen4exp: MTP attention window %d, ring %d rows\n",
                      mtp_window_, mtp_window_ + kRingSlack);
@@ -501,6 +547,10 @@ int32_t Qwen4::ple_token(int64_t row) const { return toks_[(size_t) row]; }
 Qwen4::Qwen4() = default;
 Qwen4::~Qwen4() {
     if (head_host_) cudaFreeHost(head_host_);
+    for (HostKv& h : host_kv_) {
+        if (h.pinned) cudaHostUnregister(h.base);
+        munmap(h.base, h.reserved);
+    }
 }
 
 // The n-gram table through O_DIRECT reads into a row cache (PleReader) unless Q4_PLE_IO=mmap.  Its 72-byte rows lie
@@ -728,6 +778,11 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
         store_f16(k_, B.keys, w, pos, n, st_);
         store_f16(v_, B.vals, w, pos, n, st_);
     }
+    if (B.host) {   // the VRAM copies of these rows: the cached blocks that hold them go, the mirror takes them
+        q4_hc_invalidate(B.hc, kpool_, pos, at, n, st_);
+        q4_hc_mirror(Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, B.m_kc, B.m_ks, B.m_vc, B.m_vs, w, pos,
+                     at, n, dense_last_ + 1, st_);
+    }
 }
 
 // The indexer's raw keys into the ring, and the keys of the blocks of kpool cells the tokens complete.
@@ -752,8 +807,8 @@ int Qwen4::head_key(int il, int n) const {
 void Qwen4::dense_attend(Block& B, int64_t pos, int n, const long long* at) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8c = q8();
-    const Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
-    const Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
+    const Kvq8 kq = B.host ? Kvq8{B.m_kc, B.m_ks} : q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
+    const Kvq8 vq = B.host ? Kvq8{B.m_vc, B.m_vs} : q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
     const size_t att_ctx = (size_t) std::min(opt_.max_context, dense_last_ + 1);
     const size_t score_floats = (size_t) chunk_ * n_head_ * att_ctx;
     if (n >= kStageRows && awork_) {
@@ -800,8 +855,14 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
                    a0);
     }
     const bool q8c = q8();
-    const Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
-    const Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
+    Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
+    Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
+    // --kv-host: a few tokens' picks through the VRAM block cache (a prompt batch reads the host's rows directly)
+    if (B.host && !host_zc_ && n <= B.hc.tails && n < kStageRows) {
+        q4_hc_resolve(B.hc, sel_, sel_stride_, n_top, kpool_, p0, a0, n, kq, vq, n_kv_ * head_dim_, st_);
+        kq = Kvq8{B.hc.kc, B.hc.ks};
+        vq = Kvq8{B.hc.vc, B.hc.vs};
+    }
     const float ascale = 1.f / std::sqrt((float) head_dim_);
     // a prompt batch: tiles of consecutive tokens over the union of their picks, on the tensor cores (Q4_TILES=0:
     // a token at a time, as a few tokens go)
@@ -837,6 +898,49 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     }
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
+}
+
+// --kv-host: a cache of `row` bytes a position in pinned host memory: an address range for the whole context,
+// pinned from its start as cover_host() is asked for rows.  The card reads and writes it at the same addresses
+// (needs cudaDevAttrCanUseHostPointerForRegisteredMem, checked when the first piece is pinned).
+void* Qwen4::host_kv_alloc(size_t row) {
+    if (host_next_ < host_kv_.size()) return host_kv_[host_next_++].base;   // bound again: the same caches
+    HostKv h;
+    h.row = row;
+    h.reserved = (size_t) opt_.max_context * row;
+    h.reserved = (h.reserved + 4095) / 4096 * 4096;
+    void* p = mmap(nullptr, h.reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) throw std::runtime_error("--kv-host: no address range for the attention cache");
+    h.base = (uint8_t*) p;
+    host_kv_.push_back(h);
+    ++host_next_;
+    return h.base;
+}
+
+size_t Qwen4::host_kv_bytes() const {
+    size_t b = 0;
+    for (const HostKv& h : host_kv_) b += h.reserved;
+    return b;
+}
+
+// --kv-host: the host caches pinned for the rows below `end` and a margin, in pieces of kHostGrow rows.  Pinned
+// memory stays pinned for the engine's run (a shorter conversation after a long one keeps it).
+void Qwen4::cover_host(int64_t end) {
+    constexpr int64_t kHostGrow = 16384;
+    if (host_kv_.empty()) return;
+    const int64_t rows = std::min<int64_t>(opt_.max_context, (end + 4096 + kHostGrow - 1) / kHostGrow * kHostGrow);
+    for (HostKv& h : host_kv_) {
+        const size_t want = std::min(h.reserved, ((size_t) rows * h.row + 4095) / 4096 * 4096);
+        if (want <= h.pinned) continue;
+        uint8_t* at = h.base + h.pinned;
+        ck(cudaHostRegister(at, want - h.pinned, cudaHostRegisterMapped | cudaHostRegisterPortable),
+           "--kv-host: pinning the attention cache");
+        void* dev = nullptr;
+        ck(cudaHostGetDevicePointer(&dev, at, 0), "--kv-host: the attention cache's card address");
+        if (dev != at)
+            throw std::runtime_error("--kv-host: the card does not read pinned memory at its host address");
+        h.pinned = want;
+    }
 }
 
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
@@ -1205,7 +1309,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (lo > first || hi < first + n) std::memset(dst, 0, (size_t) n * s.row);
             each_run(lo, hi, R, [&](int64_t p, int64_t row, int64_t c) {
                 ck(cudaMemcpy(dst + (size_t) (p - first) * s.row, s.p + (size_t) row * s.row, (size_t) c * s.row,
-                              cudaMemcpyDeviceToHost),
+                              B.host ? cudaMemcpyDefault : cudaMemcpyDeviceToHost),
                    "save rows");
             });
             dst += (size_t) n * s.row;
@@ -1242,7 +1346,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         for (const Side& s : sides) {
             each_run(lo, first + n, R, [&](int64_t p, int64_t row, int64_t c) {
                 ck(cudaMemcpy(s.p + (size_t) row * s.row, src + (size_t) (p - from) * s.row, (size_t) c * s.row,
-                              cudaMemcpyHostToDevice),
+                              B.host ? cudaMemcpyDefault : cudaMemcpyHostToDevice),
                    "load rows");
             });
             src += all * s.row;
@@ -1254,6 +1358,11 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         });
         src += all * key;
         if (R) ring_top_ = first + n;
+        if (B.host && n > 0) {
+            q4_hc_invalidate(B.hc, kpool_, first, nullptr, (int) n, st_);
+            q4_hc_mirror(Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, B.m_kc, B.m_ks, B.m_vc, B.m_vs,
+                         n_kv_ * head_dim_, first, nullptr, (int) n, dense_last_ + 1, st_);
+        }
     }
 }
 

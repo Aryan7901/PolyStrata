@@ -1229,6 +1229,174 @@ void q4_sel_ring(int32_t* sel, int n, int64_t add, int ring, void* stream) {
     ck("q4_sel_ring");
 }
 
+// ---- --kv-host
+
+namespace {
+
+__global__ void hc_invalidate_kernel(int32_t* __restrict__ slot_of, int32_t* __restrict__ owner, int kpool,
+                                     long long pos, const long long* __restrict__ at, int rows) {
+    if (at) pos = *at;
+    const long long b0 = pos / kpool, b1 = (pos + rows - 1) / kpool;
+    for (long long b = b0 + blockIdx.x * blockDim.x + threadIdx.x; b <= b1; b += (long long) gridDim.x * blockDim.x) {
+        const int s = slot_of[b];
+        if (s >= 0) {
+            owner[s] = -1;
+            slot_of[b] = -1;
+        }
+    }
+}
+
+// a new call: its number, no misses yet
+__global__ void hc_begin_kernel(uint32_t* ctr) {
+    ++ctr[0];
+    ctr[1] = 0;
+}
+
+// token blockIdx.y's picks: a hit stamps its slot with the call, a miss joins the call's list once
+__global__ void hc_mark_kernel(const int32_t* __restrict__ sel, int sel_stride, int n_top, int kpool,
+                               int32_t* __restrict__ slot_of, int32_t* __restrict__ want, int32_t* __restrict__ stamp,
+                               int32_t* __restrict__ misses, uint32_t* __restrict__ ctr) {
+    const int t = blockIdx.y;
+    const int call = (int) ctr[0];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_top; i += gridDim.x * blockDim.x) {
+        const int b = sel[(size_t) t * sel_stride + (size_t) i * kpool] / kpool;
+        const int s = slot_of[b];
+        if (s >= 0) stamp[s] = call;
+        else if (atomicExch(&want[b], call) != call) misses[atomicAdd(&ctr[1], 1u)] = b;
+    }
+}
+
+// each missed block takes a slot no pick of this call holds, from the clock hand on
+__global__ void hc_alloc_kernel(int32_t* __restrict__ slot_of, int32_t* __restrict__ owner,
+                                int32_t* __restrict__ stamp, int32_t* __restrict__ misses, uint32_t* __restrict__ ctr,
+                                int slots) {
+    const int call = (int) ctr[0];
+    const int n = (int) ctr[1];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        int s;
+        for (;;) {
+            s = (int) (atomicAdd(&ctr[2], 1u) % (unsigned) slots);
+            const int o = stamp[s];
+            if (o != call && atomicCAS(&stamp[s], o, call) == o) break;
+        }
+        const int b = misses[i];
+        const int old = owner[s];
+        if (old >= 0 && slot_of[old] == s) slot_of[old] = -1;
+        owner[s] = b;
+        slot_of[b] = s;
+    }
+}
+
+// a block's kpool rows (codes then scales, K then V) from the host into slot `s`: 16 bytes a thread
+__device__ __forceinline__ void hc_copy_block(const int8_t* hkc, const uint16_t* hks, const int8_t* hvc,
+                                              const uint16_t* hvs, int8_t* kc, uint16_t* ks, int8_t* vc,
+                                              uint16_t* vs, long long b, int s, int kpool, int row_n) {
+    const size_t code_b = (size_t) kpool * row_n, scale_b = (size_t) kpool * (row_n / 32) * sizeof(uint16_t);
+    const size_t n_code = code_b / 16, n_scale = scale_b / 16;
+    const int4* src[4] = {(const int4*) (hkc + b * code_b), (const int4*) ((const uint8_t*) hks + b * scale_b),
+                          (const int4*) (hvc + b * code_b), (const int4*) ((const uint8_t*) hvs + b * scale_b)};
+    int4* dst[4] = {(int4*) (kc + (size_t) s * code_b), (int4*) ((uint8_t*) ks + (size_t) s * scale_b),
+                    (int4*) (vc + (size_t) s * code_b), (int4*) ((uint8_t*) vs + (size_t) s * scale_b)};
+    for (size_t i = threadIdx.x; i < 2 * (n_code + n_scale); i += blockDim.x) {
+        const int side = i < n_code ? 0 : i < n_code + n_scale ? 1 : i < 2 * n_code + n_scale ? 2 : 3;
+        const size_t j = side == 0 ? i : side == 1 ? i - n_code : side == 2 ? i - n_code - n_scale : i - 2 * n_code - n_scale;
+        dst[side][j] = src[side][j];
+    }
+}
+
+// blocks [0, n misses) of the call, then block tails + t: token t's incomplete block
+__global__ void hc_copy_kernel(const int8_t* __restrict__ hkc, const uint16_t* __restrict__ hks,
+                               const int8_t* __restrict__ hvc, const uint16_t* __restrict__ hvs, int8_t* kc,
+                               uint16_t* ks, int8_t* vc, uint16_t* vs, const int32_t* __restrict__ slot_of,
+                               const int32_t* __restrict__ misses, const uint32_t* __restrict__ ctr, int slots,
+                               int kpool, int row_n, long long pos, const long long* __restrict__ at, int rows) {
+    if (at) pos = *at;
+    const int n = (int) ctr[1];
+    for (int i = blockIdx.x; i < n + rows; i += gridDim.x) {
+        long long b;
+        int s;
+        if (i < n) {
+            b = misses[i];
+            s = slot_of[b];
+        } else {
+            const int t = i - n;
+            b = (pos + t + 1) / kpool;   // the block its own rows past the whole ones are in
+            s = slots + t;
+        }
+        hc_copy_block(hkc, hks, hvc, hvs, kc, ks, vc, vs, b, s, kpool, row_n);
+    }
+}
+
+// the lists as rows of the VRAM cache
+__global__ void hc_remap_kernel(int32_t* __restrict__ sel, int sel_stride, int n_top, int kpool,
+                                const int32_t* __restrict__ slot_of, int slots, long long pos,
+                                const long long* __restrict__ at) {
+    if (at) pos = *at;
+    const int t = blockIdx.y;
+    const long long p = pos + t;
+    const int whole = n_top * kpool, n_sel = whole + int((p + 1) % kpool);
+    int32_t* list = sel + (size_t) t * sel_stride;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_sel; i += gridDim.x * blockDim.x) {
+        const int c = list[i];
+        const int s = i < whole ? slot_of[c / kpool] : slots + t;
+        list[i] = s * kpool + c % kpool;
+    }
+}
+
+__global__ void hc_mirror_kernel(const int8_t* __restrict__ hkc, const uint16_t* __restrict__ hks,
+                                 const int8_t* __restrict__ hvc, const uint16_t* __restrict__ hvs, int8_t* mkc,
+                                 uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, long long pos,
+                                 const long long* __restrict__ at, int rows, int mrows) {
+    if (at) pos = *at;
+    const long long end = min(pos + rows, (long long) mrows);
+    if (pos >= end) return;
+    const size_t cb = (size_t) row_n, sb = (size_t) (row_n / 32) * sizeof(uint16_t);
+    const size_t n_code = (size_t) (end - pos) * cb / 16, n_scale = (size_t) (end - pos) * sb / 16;
+    const size_t c0 = (size_t) pos * cb / 16, s0 = (size_t) pos * sb / 16;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_code; i += (size_t) gridDim.x * blockDim.x) {
+        ((int4*) mkc)[c0 + i] = ((const int4*) hkc)[c0 + i];
+        ((int4*) mvc)[c0 + i] = ((const int4*) hvc)[c0 + i];
+    }
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_scale; i += (size_t) gridDim.x * blockDim.x) {
+        ((int4*) mks)[s0 + i] = ((const int4*) hks)[s0 + i];
+        ((int4*) mvs)[s0 + i] = ((const int4*) hvs)[s0 + i];
+    }
+}
+
+}  // namespace
+
+void q4_hc_invalidate(const Q4HostCache& c, int kpool, int64_t pos, const long long* at, int rows, void* stream) {
+    if (rows <= 0) return;
+    hc_invalidate_kernel<<<std::max(1, std::min(64, grid(rows / kpool + 2, 256))), 256, 0, cs(stream)>>>(
+        c.slot_of, c.owner, kpool, (long long) pos, at, rows);
+    ck("q4_hc_invalidate");
+}
+
+void q4_hc_resolve(const Q4HostCache& c, int32_t* sel, int sel_stride, int n_top, int kpool, int64_t pos,
+                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream) {
+    if (rows <= 0) return;
+    if (rows > c.tails || rows * n_top > c.slots) throw std::logic_error("q4_hc_resolve: more picks than slots");
+    if ((kpool * row_n) % 16 || (kpool * row_n / 32 * 2) % 16) throw std::invalid_argument("q4_hc_resolve: row size");
+    hc_begin_kernel<<<1, 1, 0, cs(stream)>>>(c.ctr);
+    hc_mark_kernel<<<dim3(grid(n_top, 256), rows), 256, 0, cs(stream)>>>(sel, sel_stride, n_top, kpool, c.slot_of,
+                                                                        c.want, c.stamp, c.misses, c.ctr);
+    hc_alloc_kernel<<<1, 1024, 0, cs(stream)>>>(c.slot_of, c.owner, c.stamp, c.misses, c.ctr, c.slots);
+    hc_copy_kernel<<<256, 128, 0, cs(stream)>>>(hk.codes, hk.scales, hv.codes, hv.scales, c.kc, c.ks, c.vc, c.vs,
+                                                c.slot_of, c.misses, c.ctr, c.slots, kpool, row_n, (long long) pos, at,
+                                                rows);
+    hc_remap_kernel<<<dim3(grid(n_top * kpool + kpool, 256), rows), 256, 0, cs(stream)>>>(
+        sel, sel_stride, n_top, kpool, c.slot_of, c.slots, (long long) pos, at);
+    ck("q4_hc_resolve");
+}
+
+void q4_hc_mirror(Kvq8 hk, Kvq8 hv, int8_t* mkc, uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, int64_t pos,
+                  const long long* at, int rows, int mrows, void* stream) {
+    if (rows <= 0 || (!at && pos >= mrows)) return;
+    hc_mirror_kernel<<<64, 256, 0, cs(stream)>>>(hk.codes, hk.scales, hv.codes, hv.scales, mkc, mks, mvc, mvs, row_n,
+                                                 (long long) pos, at, rows, mrows);
+    ck("q4_hc_mirror");
+}
+
 size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim) {
     return size_t(rows) * n_head * splits * (dim + 2);
 }
