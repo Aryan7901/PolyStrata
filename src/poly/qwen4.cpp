@@ -997,6 +997,17 @@ bool Qwen4::act_q8_rows(const float* gate_up, void* q8, int n, int rows, float l
     return true;
 }
 
+// Q4_MERGE=1: a layer's tail (the experts' sum into the streams) and the next layer's head recorded as one graph,
+// as Inkling 2 does: one launch less a layer after the CPU's experts (the role of upstream 316008cc7's
+// q4_moe_combine_gr_write, which folds the tail into the experts' sum).  The same launches, in the same order.
+bool Qwen4::merge_heads() const {
+    static const bool on = [] {
+        const char* e = std::getenv("Q4_MERGE");
+        return e && std::atoi(e) == 1;
+    }();
+    return on;
+}
+
 // The draft block is one more attention layer.
 void Qwen4::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], pos, n); }
 void Qwen4::block_rows(int64_t pos, int n) {

@@ -68,6 +68,7 @@ protected:
     bool output_in_vram() const override { return !head_short_; }
     void router_scores(const Layer& L, int n) override;
     bool act_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, const ExpertScales& es) override;
+    bool merge_heads() const override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
