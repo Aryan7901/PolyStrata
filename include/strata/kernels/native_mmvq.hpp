@@ -157,6 +157,9 @@ bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_i
 // either way.  On by default on HIP (measured on an RX 7800 XT), off by default on CUDA (not measured there);
 // STRATA_SLOTS_WARP=0 turns it off, =1 on.
 bool native_mmvq_slots_wide();
+/// A family's own default for native_mmvq_slots_wide(), set before its first launch (strata-poly's Qwen4, where it
+/// was measured on CUDA): 1 on, 0 off, -1 back to STRATA_SLOTS_WARP / the platform default.  The same bits either way.
+void native_mmvq_set_slots_wide(int mode);
 // native_mmvq_slots with the matrices the card picked, so that the launch needs nothing of the host (a decode
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with

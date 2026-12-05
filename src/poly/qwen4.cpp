@@ -155,6 +155,9 @@ void Qwen4::load_geometry() {
             need(ple_off_[(size_t) h] + ple_voc_[(size_t) h] <= ple_rows_, "a PLE head is past the table's end");
     }
 
+    // the cached experts' wide slot launches (kernels::native_mmvq_slots_wide; upstream 316008cc7 turns its
+    // lane_slots_ on for Qwen4): the same bits, measured faster here.  STRATA_SLOTS_WARP=0 keeps them off.
+    if (!std::getenv("STRATA_SLOTS_WARP")) kernels::native_mmvq_set_slots_wide(1);
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
@@ -997,13 +1000,13 @@ bool Qwen4::act_q8_rows(const float* gate_up, void* q8, int n, int rows, float l
     return true;
 }
 
-// Q4_MERGE=1: a layer's tail (the experts' sum into the streams) and the next layer's head recorded as one graph,
+// Q4_MERGE (default on; =0 off): a layer's tail (the experts' sum into the streams) and the next layer's head recorded as one graph,
 // as Inkling 2 does: one launch less a layer after the CPU's experts (the role of upstream 316008cc7's
 // q4_moe_combine_gr_write, which folds the tail into the experts' sum).  The same launches, in the same order.
 bool Qwen4::merge_heads() const {
     static const bool on = [] {
         const char* e = std::getenv("Q4_MERGE");
-        return e && std::atoi(e) == 1;
+        return !(e && std::atoi(e) == 0);
     }();
     return on;
 }

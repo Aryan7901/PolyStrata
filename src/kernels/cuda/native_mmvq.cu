@@ -3315,7 +3315,14 @@ void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_o
 
 }  // namespace
 
+namespace {
+int g_slots_wide = -1;   // native_mmvq_set_slots_wide(): -1 = STRATA_SLOTS_WARP's (or the platform's) default
+}
+
+void native_mmvq_set_slots_wide(int mode) { g_slots_wide = mode; }
+
 bool native_mmvq_slots_wide() {
+    if (g_slots_wide >= 0) return g_slots_wide == 1;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SLOTS_WARP");
 #if defined(__HIPCC__)
