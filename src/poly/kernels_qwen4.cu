@@ -201,6 +201,38 @@ gdn_out_q8_kernel(float* __restrict__ out, const float* __restrict__ z, size_t z
     store_q8_1(y, outq, at);
 }
 
+// acc[row][i] *= sigmoid(g[row * g_stride + i]), and acc's Q8_1 (rows of n back to back; n a multiple of 32).
+__global__ void mul_sigmoid_q8_kernel(float* __restrict__ acc, const float* __restrict__ g, Q81* __restrict__ q,
+                                      int n, int g_stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t at = size_t(blockIdx.y) * n + i;
+    const float y = acc[at] * sigmoidf_(g[size_t(blockIdx.y) * g_stride + i]);
+    acc[at] = y;
+    store_q8_1(y, q, at);
+}
+
+// swiglu_clamp_kernel's value of gate[i], up[i] (or of a row of gate_up: n gate values then n up values) straight
+// into its Q8_1 (n a multiple of 32): the float output is not written.
+__global__ void swiglu_q8_kernel(const float* __restrict__ gate, const float* __restrict__ up, Q81* __restrict__ q,
+                                 int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t at = size_t(blockIdx.y) * n + i;
+    const float g = fminf(gate[at], limit);
+    const float u = fminf(fmaxf(up[at], -limit), limit);
+    store_q8_1(g / (1.0f + expf(-g)) * u, q, at);
+}
+
+__global__ void swiglu_rows_q8_kernel(const float* __restrict__ gate_up, Q81* __restrict__ q, int n, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float g = fminf(row[i], limit);
+    const float u = fminf(fmaxf(row[n + i], -limit), limit);
+    store_q8_1(g / (1.0f + expf(-g)) * u, q, size_t(blockIdx.y) * n + i);
+}
+
 // hc_post_kernel (when x is given) then hc_norm_kernel on the stream, and the normed stream's Q8_1.  A block of 256 a
 // token's stream; n a multiple of 256.
 __global__ void hc_post_norm_q8_kernel(const float* __restrict__ x, const float* __restrict__ inject,
@@ -949,6 +981,27 @@ void q4_gdn_out_q8(float* out, const float* z, size_t z_stride, const float* o_n
     if (dim != 128) throw std::invalid_argument("q4_gdn_out_q8: heads of 128 values");
     gdn_out_q8_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, z_stride, o_norm, (Q81*) outq, dim, n_head, eps);
     ck("q4_gdn_out_q8");
+}
+
+void q4_mul_sigmoid_q8(float* acc, const float* g, void* q, int n, int rows, int g_stride, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32 != 0 || rows > 65535) throw std::invalid_argument("q4_mul_sigmoid_q8: rows of a multiple of 32");
+    mul_sigmoid_q8_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(acc, g, (Q81*) q, n, g_stride);
+    ck("q4_mul_sigmoid_q8");
+}
+
+void q4_swiglu_q8(const float* gate, const float* up, void* q, int n, int rows, float limit, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("q4_swiglu_q8: rows of a multiple of 32");
+    swiglu_q8_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate, up, (Q81*) q, n, limit);
+    ck("q4_swiglu_q8");
+}
+
+void q4_swiglu_rows_q8(const float* gate_up, void* q, int n, int rows, float limit, void* stream) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("q4_swiglu_rows_q8: rows of a multiple of 32");
+    swiglu_rows_q8_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, (Q81*) q, n, limit);
+    ck("q4_swiglu_rows_q8");
 }
 
 void q4_hc_lo_q8(const float* li, float* lo, void* loq, float* inject, int lr, int extra, int hc, int rows,

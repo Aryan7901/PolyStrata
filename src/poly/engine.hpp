@@ -809,6 +809,9 @@ protected:
     }
     /// The activation of `rows` rows of n gate then n up values into rows of n (the card's experts).
     void act_rows(const float* gate_up, float* out, int n, int rows, float limit, const ExpertScales* es);
+    /// The cached experts' activation of `rows` gate|up rows straight into its Q8_1 (q8) for the down product, in
+    /// place of act_rows() and native_quantize_q8_1(): false, with nothing launched, where a family has no such form.
+    virtual bool act_q8_rows(const float*, void*, int, int, float, const ExpertScales&) { return false; }
     std::vector<float> clamp_exp_, clamp_shexp_;   ///< a layer's SwiGLU limits: the routed experts', the shared one's
     /// a prompt batch's products go through guard_half_sums(): the model's activations can sum past a half's range
     /// in a block.  Off for the models whose sums stay in range: it cost LFM2.5 4% of a 30K prompt's read on a 5090.

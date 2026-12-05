@@ -363,6 +363,7 @@ void Qwen4::assign_scratch() {
     if (const char* value = std::getenv("Q4_HC_FUSE")) hc_fused_ = std::atoi(value) == 1;
     if (const char* value = std::getenv("Q4_FUSE_GDN")) fuse_gdn_ = std::atoi(value) == 1;
     if (const char* value = std::getenv("Q4_FUSE_STATE")) fuse_state_ = std::max(0, std::atoi(value));
+    if (const char* value = std::getenv("Q4_FUSE_Q8")) fuse_q8_ = std::atoi(value) == 1;
     // The fused launches' scratch is sized for the few tokens they take and allocated whether they are on or not,
     // so that switching them leaves the same room for experts (the same placement: an A/B of the same bits).
     const size_t few = std::min<size_t>(n, kStageRows);
@@ -806,6 +807,12 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     const int dense = dense_rows(pos, n);
     if (dense > 0) dense_attend(B, pos, dense, at);
     if (dense < n) sparse_attend(B, pos, dense, n - dense, at);
+    // Q4_FUSE_Q8: the gate and the Q8_1 of ssm_out's input in one launch (upstream 316008cc7's q4_mul_sigmoid_q8_1)
+    if (fuse_q8_ && gq_ && n < kStageRows && head_dim_ % 32 == 0 && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16) {
+        q4_mul_sigmoid_q8(att_, qg_ + head_dim_, gq_, head_dim_, n * n_head_, 2 * head_dim_, st_);
+        lin(B.wo, att_, ao_, n, gq_);
+        return;
+    }
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -950,10 +957,25 @@ bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
 void Qwen4::moe_shared(const Layer& L, int il, int n) {
     lin(L.sh_gate, xn_, g_, n, xq_);
     lin(L.sh_up, xn_, u_, n, xq_);
-    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-    lin(L.sh_down, h_, fo_, n);
+    // Q4_FUSE_Q8: the activation straight into sh_down's Q8_1 (upstream 316008cc7's q4_swiglu_clamp_q8_1)
+    if (fuse_q8_ && gq_ && n < kStageRows && n_ff_shexp_ % 32 == 0 && L.sh_down.type != kTypeF32 &&
+        L.sh_down.type != kTypeBF16) {
+        q4_swiglu_q8(g_, u_, gq_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
+        lin(L.sh_down, h_, fo_, n, gq_);
+    } else {
+        swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+        lin(L.sh_down, h_, fo_, n);
+    }
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+}
+
+// Q4_FUSE_Q8: the cached experts' SwiGLU straight into the down product's Q8_1 (upstream 316008cc7's
+// swiglu_clamp_q8_rows), where they have no scales.
+bool Qwen4::act_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, const ExpertScales& es) {
+    if (!fuse_q8_ || es.gate || es.up || gelu_ || situ_.kind == Act::kSitu || n % 32 != 0) return false;
+    q4_swiglu_rows_q8(gate_up, q8, n, rows, limit, st_);
+    return true;
 }
 
 // The draft block is one more attention layer.

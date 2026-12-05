@@ -49,6 +49,12 @@ void q4_gdn_conv_gates(const float* x, size_t x_stride, const float* ba, const f
 /// gdn_step's output norm and sigmoid gate (z: z_stride floats a token), in place, and the output's Q8_1 into outq.
 void q4_gdn_out_q8(float* out, const float* z, size_t z_stride, const float* o_norm, void* outq, int dim, int n_head,
                    int rows, float eps, void* stream);
+/// mul_sigmoid(acc, g, n, rows, g_stride, false) and acc's Q8_1 (rows of n back to back).
+void q4_mul_sigmoid_q8(float* acc, const float* g, void* q, int n, int rows, int g_stride, void* stream);
+/// swiglu_clamp(gate, up, h, rows * n) quantized into q (h not written).
+void q4_swiglu_q8(const float* gate, const float* up, void* q, int n, int rows, float limit, void* stream);
+/// swiglu_clamp_rows (no expert scales) quantized into q (the float rows not written).
+void q4_swiglu_rows_q8(const float* gate_up, void* q, int n, int rows, float limit, void* stream);
 
 // ---- the n-gram embedding (PLE)
 

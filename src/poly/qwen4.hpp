@@ -67,6 +67,7 @@ protected:
     void output_logits(const float* h, float* logits, int rows) override;
     bool output_in_vram() const override { return !head_short_; }
     void router_scores(const Layer& L, int n) override;
+    bool act_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, const ExpertScales& es) override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
@@ -149,6 +150,7 @@ private:
     // Decode fusions ported from upstream 316008cc7 / eb5ff835a, each bit for bit the launches it replaces:
     bool fuse_gdn_ = false;  ///< Q4_FUSE_GDN: qkv|z and beta|alpha one product each, conv+norm+gates, out+gate+Q8_1
     int fuse_state_ = 0;     ///< Q4_FUSE_STATE=W: the GDN state update W warps a block, snapshots streamed (0: 32, plain)
+    bool fuse_q8_ = false;   ///< Q4_FUSE_Q8: SwiGLU (shared and cached experts) and the attention's gate into Q8_1
     void* gq_ = nullptr;     ///< the Q8_1 rows those fused launches write for the product after them
     float *fpz_ = nullptr, *fqkv_ = nullptr, *fgated_ = nullptr, *fba_ = nullptr, *fdec_ = nullptr, *fshr_ = nullptr;
     // PLE
