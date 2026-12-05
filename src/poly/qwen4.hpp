@@ -8,6 +8,7 @@
 // shared one.  One more block after the model's guesses ahead.
 #pragma once
 
+#include "basinkv.hpp"
 #include "engine.hpp"
 
 #include <array>
@@ -95,6 +96,7 @@ private:
         Dev iq, ik, iq_norm, ik_norm;
         uint16_t* pool = nullptr;   ///< a block's key a kpool rows, fp16
         uint16_t* ring = nullptr;   ///< the latest ring_ rows' raw keys, fp16
+        int basin = -1;             ///< --basinkv: this trunk attention layer's index in basin_
         int kv_ring = 0;            ///< the draft block's: its caches hold the rows of the last kv_ring positions,
                                     ///< position p in row p % kv_ring, and pool block b's key in b % (kv_ring / kpool)
         // the n-gram embedding
@@ -110,6 +112,8 @@ private:
                 const float* post_inject = nullptr, void* out_q8 = nullptr);
     void gdn(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
+    void attn_basin(Block& B, int64_t pos, int n);
+    void basin_store(Block& B, int64_t pos, int n);
     void attn_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
     void qsa_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
     void dense_attend(Block& B, int64_t pos, int n, const long long* at = nullptr);
@@ -125,6 +129,13 @@ public:
     ~Qwen4() override;
 private:
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
+
+    // --basinkv (upstream PolyStrata's BasinKV, ported): the trunk's attention layers keep a fixed fp16 hot slab
+    // in VRAM and their history in pinned RAM, and attend to what BasinKV's own index brought into the slab.
+    std::unique_ptr<BasinKvPool> basin_;
+    uint16_t* basin_k_ = nullptr;   ///< a prompt batch's exact attention: every row before it, fp16, materialized
+    uint16_t* basin_v_ = nullptr;
+    int basin_rows_ = 0;
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
     Hc out_hc_;                   ///< the output's mixer, which is its norm

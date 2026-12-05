@@ -249,7 +249,9 @@ void Qwen4::load_layer(int il) {
     // A layer's launches are the same for every token (the attention's read the position on the card, and are
     // recorded again for each size of the context, head_key()), but the PLE layer's, which read the rows the host
     // gathers: those launch as they go.
-    L.fixed = !B.ple;
+    // --basinkv's attention layers launch as they go: BasinKV's host-side bookkeeping (its block boundaries,
+    // flushes and prefetches) is not recorded here.
+    L.fixed = !B.ple && !(opt_.basinkv && !B.gdn && il < n_layer_);
     load_moe(il);
     B.sh_gate_inp = f32("ffn_gate_inp_shexp.weight", n_embd_);
     if (il == n_layer_ - 1) {   // the output's mixer, the model's output norm
@@ -294,6 +296,7 @@ void Qwen4::alloc_caches() {
         if ((int64_t) mtp_window_ + kRingSlack >= opt_.max_context) mtp_window_ = 0;
     }
     float* st = state_;
+    int n_basin = 0;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
@@ -306,6 +309,10 @@ void Qwen4::alloc_caches() {
                 B.hist = st;
                 st += hist_n;
             }
+            continue;
+        }
+        if (opt_.basinkv && il < n_layer_) {   // the trunk's attention: BasinKV holds its rows
+            B.basin = n_basin++;
             continue;
         }
         B.kv_ring = il == n_layer_ && mtp_window_ > 0 ? mtp_window_ + kRingSlack : 0;
@@ -326,6 +333,45 @@ void Qwen4::alloc_caches() {
         B.pool = (uint16_t*) cache((size_t) idx_dim_ * sizeof(uint16_t), kpool_);
         B.ring = ring;
         ring += ring_n;
+    }
+    if (opt_.basinkv && !basin_ && n_basin > 0) {
+        if (opt_.batch > 0) throw std::runtime_error("--basinkv takes one sequence (no --batch)");
+        if (opt_.basinkv_resident < 256 || opt_.basinkv_resident % 256 != 0)
+            throw std::runtime_error("--basinkv-resident must be a multiple of 256 and >= 256");
+        if (opt_.basinkv_cap < 1 || opt_.basinkv_cap > 64) throw std::runtime_error("--basinkv-cap must be 1..64");
+        if (!basinkv_gpu_available()) throw std::runtime_error("--basinkv needs CUDA");
+        BasinKvConfig cfg;
+        cfg.n_layers = n_basin;
+        cfg.n_head_q = n_head_;
+        cfg.n_head_kv = n_kv_;
+        cfg.head_dim = head_dim_;
+        cfg.rope_dim = n_rot_;
+        cfg.block_size = 16;
+        basinkv_partition_window(opt_.basinkv_resident, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks,
+                                 cfg.local_blocks);
+        cfg.max_seq_len = opt_.max_context;
+        cfg.transfer_cap = opt_.basinkv_cap;
+        cfg.quest_alpha = opt_.basinkv_alpha;
+        cfg.sphere_beta = opt_.basinkv_beta;
+        cfg.index_mode = basinkv_parse_index_mode(opt_.basinkv_index);
+        cfg.host_quant = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        cfg.device_id = device_;
+        basin_ = std::make_unique<BasinKvPool>();
+        basin_->init(cfg);
+        const BasinKvFootprint f = basin_->footprint();
+        const double mib = 1.0 / (1024.0 * 1024.0);
+        std::fprintf(stderr,
+                     "strata-poly: qwen4exp BasinKV: %d layers, resident %d (%d sink + %d sparse + %d local, B=%d), "
+                     "cap %d, index %s (alpha %.2f, beta %.2f), host %s, UVA %s | GPU %.1f MiB, pinned RAM %.1f MiB\n",
+                     cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                     cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode), cfg.effective_alpha(),
+                     cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant), basin_->is_using_uva() ? "on" : "off",
+                     f.gpu_total_bytes * mib, f.host_pinned_bytes * mib);
+        // A prompt batch past the slab attends exactly to every row before it (upstream's exact chunked prefill,
+        // here in one piece: the rows are materialized from the host tier into these fp16 buffers).
+        basin_rows_ = opt_.max_context;
+        basin_k_ = (uint16_t*) dmalloc((size_t) basin_rows_ * row * sizeof(uint16_t), "BasinKV prefill rows");
+        basin_v_ = (uint16_t*) dmalloc((size_t) basin_rows_ * row * sizeof(uint16_t), "BasinKV prefill rows");
     }
     if (mtp_window_ > 0)
         std::fprintf(stderr, "strata-poly: qwen4exp: MTP attention window %d, ring %d rows\n",
@@ -755,6 +801,7 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
 
 void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
+    if (B.basin >= 0) return attn_basin(B, pos, n);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the positions from the card
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_,
@@ -766,6 +813,68 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     const int dense = dense_rows(pos, n);
     if (dense > 0) dense_attend(B, pos, dense, at);
     if (dense < n) sparse_attend(B, pos, dense, n - dense, at);
+    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+    lin(B.wo, att_, ao_, n);
+}
+
+// --basinkv: the keys and values of n tokens into BasinKV (k_, v_ as attn_store() makes them).
+void Qwen4::basin_store(Block& B, int64_t pos, int n) {
+    lin(B.wk, xn_, kraw_, n, xq_);
+    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
+                   nullptr, nullptr, sections_, nullptr);
+    lin(B.wv, xn_, v_, n, xq_);
+}
+
+// --basinkv's attention (upstream 654eab842's attn_basinkv on this port): no QSA.  Within the hot slab (the first
+// basinkv_resident rows) every token attends to every row before it.  Past it, a prompt batch attends to every row
+// before it, read back from the host tier, and primes the slab with its last query; a token, or a window's tokens
+// a block's run at a time, attends to the slab, which BasinKV's index refills after each step.
+void Qwen4::attn_basin(Block& B, int64_t pos, int n) {
+    lin(B.wq, xn_, qg_, n, xq_);
+    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_,
+                   st_, nullptr, nullptr, sections_, nullptr);
+    basin_store(B, pos, n);
+    const float scale = 1.f / std::sqrt((float) head_dim_);
+    const int res = basin_->resident_tokens();
+    const int L = B.basin;
+    uint16_t* hk = basin_->hot_k(L);
+    uint16_t* hv = basin_->hot_v(L);
+    const size_t hq = (size_t) n_head_ * head_dim_, kvw = (size_t) n_kv_ * head_dim_;
+    if (n == 1) {
+        basin_->append_decode_token_f32(L, k_, v_, (int32_t) pos, st_);
+        attend(q_, hk, hv, basin_->effective_pos(pos), 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_);
+        basin_->submit_lookahead_f32(L, q_, st_);
+    } else if (pos + n <= res) {
+        basin_->append_prefill_chunk_f32(L, k_, v_, (int32_t) pos, n, st_);
+        if (n >= kStageRows && awork_)
+            attend_batch(blas_, q_, hk, hv, pos, n, score_, (size_t) chunk_ * n_head_ * std::min(opt_.max_context,
+                         dense_last_ + 1), awork_, att_, head_dim_, n_head_, n_kv_, scale, st_);
+        else
+            attend(q_, hk, hv, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_);
+    } else if (n < kStageRows && windowed_) {
+        // a window of guesses: a block's run of its tokens at a time, each run over the slab as it is then
+        const int bs = basin_->config().block_size;
+        for (int off = 0; off < n;) {
+            const int64_t p = pos + off;
+            const int seg = std::min(n - off, bs - (int) (p % bs));
+            for (int t = 0; t < seg; ++t)
+                basin_->append_decode_token_f32(L, k_ + (size_t) (off + t) * kvw, v_ + (size_t) (off + t) * kvw,
+                                                (int32_t) (p + t), st_);
+            attend(q_ + (size_t) off * hq, hk, hv, basin_->effective_pos(p), seg, score_, chunk_,
+                   att_ + (size_t) off * hq, head_dim_, n_head_, n_kv_, scale, st_);
+            off += seg;
+        }
+        basin_->submit_lookahead_f32(L, q_ + (size_t) (n - 1) * hq, st_);
+    } else {
+        basin_->append_prefill_chunk_f32(L, k_, v_, (int32_t) pos, n, st_);
+        if (pos + n > basin_rows_) throw std::logic_error("BasinKV: the prefill rows outgrow their buffer");
+        basin_->materialize_range_f16(L, 0, (int32_t) (pos + n), basin_k_, basin_v_, st_);
+        if (!awork_) throw std::logic_error("BasinKV: a prompt batch past the slab needs the prompt scratch");
+        attend_batch(blas_, q_, basin_k_, basin_v_, pos, n, score_, (size_t) chunk_ * n_head_ *
+                     std::min(opt_.max_context, dense_last_ + 1), awork_, att_, head_dim_, n_head_, n_kv_, scale, st_);
+        const int prime = std::min(64, basin_->config().sparse_blocks);
+        if (prime > 0) basin_->submit_lookahead_f32(L, q_ + (size_t) (n - 1) * hq, st_, prime);
+    }
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -1091,6 +1200,7 @@ void each_run(int64_t lo, int64_t hi, int64_t ring, F f) {
 }  // namespace
 
 void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+    if (basin_) throw std::runtime_error("--basinkv: saving and restoring the attention caches is not ported");
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
@@ -1127,6 +1237,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 }
 
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    if (basin_) throw std::runtime_error("--basinkv: saving and restoring the attention caches is not ported");
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);

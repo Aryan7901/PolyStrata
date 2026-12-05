@@ -1587,6 +1587,13 @@ void usage() {
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
+                 "  --basinkv              qwen4exp: upstream PolyStrata's BasinKV, opt-in (alias --kv-sparse): a fixed\n"
+                 "                         fp16 hot slab in VRAM, the history in pinned RAM, its own block index; NOT\n"
+                 "                         QSA (prefill attends to every row, decode to the slab)\n"
+                 "  --basinkv-resident N   hot-slab tokens a layer, a multiple of 256 (default 2048)\n"
+                 "  --basinkv-cap N        cold blocks admitted a KV head a step, 1..64 (default 8)\n"
+                 "  --basinkv-index quest|sphere   --basinkv-kv-quant int8|wht_int4\n"
+                 "  --basinkv-alpha F      --basinkv-beta F\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
@@ -1725,6 +1732,13 @@ int main(int argc, char** argv) {
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--no-graphs") o.graphs = false;
+        else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
+        else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
+        else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
+        else if (a == "--basinkv-index") o.basinkv_index = val();
+        else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
+        else if (a == "--basinkv-alpha") o.basinkv_alpha = (float) std::atof(val());
+        else if (a == "--basinkv-beta") o.basinkv_beta = (float) std::atof(val());
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv") {
             const std::string fmt = val();

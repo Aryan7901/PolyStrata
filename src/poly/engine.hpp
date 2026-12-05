@@ -127,6 +127,15 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    // Opt-in BasinKV sparse KV offload (--basinkv, qwen4exp): upstream PolyStrata's BasinKV (654eab842, 60e90045b),
+    // a fixed fp16 hot slab in VRAM, the full history in pinned RAM and its own block index (src/poly/basinkv.*).
+    bool basinkv = false;
+    int basinkv_resident = 2048;
+    int basinkv_cap = 8;
+    float basinkv_alpha = -1.f;
+    float basinkv_beta = 0.10f;
+    std::string basinkv_index = "quest";
+    std::string basinkv_kv_quant = "int8";
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
