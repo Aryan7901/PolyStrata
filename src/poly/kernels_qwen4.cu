@@ -233,6 +233,131 @@ __global__ void swiglu_rows_q8_kernel(const float* __restrict__ gate_up, Q81* __
     store_q8_1(g / (1.0f + expf(-g)) * u, q, size_t(blockIdx.y) * n + i);
 }
 
+// ---- the mixer's two products with their reductions fused in (ported from upstream 316008cc7's
+// q4_gr_down_silu_quant and q4_gr_up_gate_mean_quant).  Each product is native_small_mmvq_kernel's for Q8_0 weights
+// and Q8_1 activations, transcribed: the same lanes read the same blocks, the warps' sums meet in the same order, and
+// a row's value is the lane's that kernel takes, so every product is the same bits as lin()'s, and so is what the
+// fused reductions make of it (hc_lo_kernel's, hc_mean_kernel's and native_quantize_q8_1()'s arithmetic).
+
+constexpr int kHcMaxRows = 8;   // tokens a launch
+
+struct Q80 {
+    __half d;
+    int8_t qs[32];
+};
+
+__device__ __forceinline__ int q80_int(const Q80* b, int i) {   // load_int_b2: the codes are 2-byte aligned
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(b->qs) + 2 * i;
+    return int(uint32_t(p[0]) | (uint32_t(p[1]) << 16));
+}
+
+// small_q8_dot (Q8_0 x Q8_1, two ints a lane from int kqs)
+__device__ __forceinline__ float q80_dot(const Q80* w, const Q81* x, int kqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) sumi = __dp4a(q80_int(w, kqs + i), reinterpret_cast<const int*>(x->qs)[kqs + i], sumi);
+    const float d0 = __half2float(w->d);
+    const float d1 = __low2float(x->ds);
+    return d0 * d1 * float(sumi);
+}
+
+// The down product (n_in values a row, one block of 4 warps a row as native_small_mmvq_kernel takes n_in >= 1024),
+// then hc_lo_kernel: lo = silu(v / hc) for rows below lr, inject = v / hc for the extra rows after them.
+__global__ void __launch_bounds__(128)
+hc_down_lo_kernel(const Q80* __restrict__ w, const Q81* __restrict__ xq, float* __restrict__ lo,
+                  float* __restrict__ inject, int n_in, int lr, int extra, float inv, int rows) {
+    const int r = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nb = n_in / 32;
+    float tmp[kHcMaxRows];
+#pragma unroll
+    for (int t = 0; t < kHcMaxRows; ++t) tmp[t] = 0.0f;
+    const Q80* wr = w + size_t(r) * nb;
+    const int kqs = 2 * (tid % 4);
+    for (int kbx = tid / 4; kbx < nb; kbx += 32) {
+#pragma unroll
+        for (int t = 0; t < kHcMaxRows; ++t)
+            if (t < rows) tmp[t] += q80_dot(wr + kbx, xq + size_t(t) * nb + kbx, kqs);
+    }
+    __shared__ float partial[3][kHcMaxRows][32];
+    if (warp > 0)
+#pragma unroll
+        for (int t = 0; t < kHcMaxRows; ++t) partial[warp - 1][t][lane] = tmp[t];
+    __syncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int t = 0; t < kHcMaxRows; ++t) {
+        if (t >= rows) break;
+        float v = tmp[t];
+#pragma unroll
+        for (int l = 0; l < 3; ++l) v += partial[l][t][lane];
+        v = warp_sum(v);
+        if (lane != 0) continue;
+        if (r < lr) lo[size_t(t) * lr + r] = siluf_(v * inv);
+        else inject[size_t(t) * extra + (r - lr)] = v * inv;
+    }
+}
+
+// The up product (lr inputs: native_small_mmvq_kernel's small-n_in form, four rows a block, every row's sum from
+// warp 0, row R's from lane R % 4), lo's Q8_1 made in the block first as native_quantize_q8_1() makes it; then
+// hc_mean_q8_kernel: out[i] = mean over the streams of xn * sigmoid(gate), and with outq its Q8_1, by the last of
+// the 8 blocks that finish a 32-value block (cnt: n / 32 counters, zero, left zero).  A warp a column, 4 a block.
+__global__ void __launch_bounds__(128)
+hc_up_mean_kernel(const Q80* __restrict__ w, const float* __restrict__ lo, const float* __restrict__ xn,
+                  float* __restrict__ out, Q81* __restrict__ outq, unsigned* __restrict__ cnt, int n, int hc, int lr,
+                  float inv, int rows) {
+    __shared__ Q81 sq[kHcMaxRows][8];   // lo's Q8_1: lr <= 256
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nb = lr / 32;
+    for (int t = 0; t < rows; ++t)
+        for (int j = tid; j < lr; j += blockDim.x) store_q8_1(lo[size_t(t) * lr + j], sq[t], j);
+    __syncthreads();
+    const int i = blockIdx.x * 4 + warp;   // the column
+    const int kbx = lane / 4, kqs = 2 * (lane % 4);
+    float sum[kHcMaxRows];
+#pragma unroll
+    for (int t = 0; t < kHcMaxRows; ++t) sum[t] = 0.0f;
+    for (int st = 0; st < hc; ++st) {
+        const size_t R = size_t(st) * n + i;
+        const Q80* wr = w + R * nb;
+#pragma unroll
+        for (int t = 0; t < kHcMaxRows; ++t) {
+            if (t >= rows) break;
+            float v = kbx < nb ? q80_dot(wr + kbx, &sq[t][kbx], kqs) : 0.0f;
+            // the three other warps' partials, all zero (their blocks are past n_in), added as that kernel adds them
+#pragma unroll
+            for (int l = 0; l < 3; ++l) v += 0.0f;
+            v = warp_sum(v);
+            const float g = __shfl_sync(0xffffffffu, v, int(R & 3));
+            const size_t base = size_t(t) * hc * n + i;
+            sum[t] += xn[base + size_t(st) * n] * sigmoidf_(g);
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int t = 0; t < kHcMaxRows; ++t) {
+            if (t >= rows) break;
+            const float v = inv * sum[t];
+            out[size_t(t) * n + i] = v;
+        }
+    if (!outq) return;
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        unsigned* c = cnt + blockIdx.x / 8;
+        last = atomicAdd(c, 1u) == 7u;
+        if (last) atomicExch(c, 0u);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int g0 = (blockIdx.x / 8) * 32;
+    for (int t = warp; t < rows; t += 4) {
+        const float v = *reinterpret_cast<const volatile float*>(out + size_t(t) * n + g0 + lane);
+        store_q8_1(v, outq, size_t(t) * n + g0 + lane);
+    }
+}
+
 // hc_post_kernel (when x is given) then hc_norm_kernel on the stream, and the normed stream's Q8_1.  A block of 256 a
 // token's stream; n a multiple of 256.
 __global__ void hc_post_norm_q8_kernel(const float* __restrict__ x, const float* __restrict__ inject,
@@ -962,6 +1087,24 @@ void q4_hc_post_norm_q8(const float* x, const float* inject, float* r, const flo
     if (n_embd % 256 != 0) throw std::invalid_argument("q4_hc_post_norm_q8: streams of a multiple of 256 values");
     hc_post_norm_q8_kernel<<<rows * hc, 256, 0, cs(stream)>>>(x, inject, r, w, y, (Q81*) yq, n_embd, hc, eps);
     ck("q4_hc_post_norm_q8");
+}
+
+bool q4_hc_down_lo(const void* w, const void* xq, float* lo, float* inject, int n_in, int lr, int extra, int hc,
+                   int rows, void* stream) {
+    if (rows < 1 || rows > kHcMaxRows || n_in % 1024 != 0 || lr % 32 != 0) return false;
+    hc_down_lo_kernel<<<lr + extra, 128, 0, cs(stream)>>>((const Q80*) w, (const Q81*) xq, lo, inject, n_in, lr, extra,
+                                                          1.0f / float(hc), rows);
+    ck("q4_hc_down_lo");
+    return true;
+}
+
+bool q4_hc_up_mean(const void* w, const float* lo, const float* xn, float* out, void* outq, unsigned* cnt, int n_embd,
+                   int hc, int lr, int rows, void* stream) {
+    if (rows < 1 || rows > kHcMaxRows || lr % 32 != 0 || lr > 256 || n_embd % 32 != 0 || (outq && !cnt)) return false;
+    hc_up_mean_kernel<<<n_embd / 4, 128, 0, cs(stream)>>>((const Q80*) w, lo, xn, out, (Q81*) outq, cnt, n_embd, hc,
+                                                          lr, 1.0f / float(hc), rows);
+    ck("q4_hc_up_mean");
+    return true;
 }
 
 void q4_gdn_conv_gates(const float* x, size_t x_stride, const float* ba, const float* w, float* past, float* qkv,

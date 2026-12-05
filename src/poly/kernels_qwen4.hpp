@@ -39,6 +39,14 @@ void q4_hc_mean_q8(const float* xn, const float* gate, float* out, void* outq, i
 
 // ---- fused decode forms (ported from upstream 316008cc7 / eb5ff835a), bit for bit the launches they replace
 
+/// The mixer's down product (Q8_0 w, n_in -> lr + extra rows, xq the normed streams' Q8_1) and q4_hc_lo's
+/// reduction (lo, inject), in one launch; and its up product (Q8_0, lr -> hc * n_embd) of lo with q4_hc_mean_q8's
+/// (outq null: q4_hc_mean's) in another.  cnt: n_embd / 32 zeroed counters, left zero.  1 to 8 tokens.  The same
+/// bits as lin() and the unfused kernels.  False, with nothing launched, for a shape they do not take.
+bool q4_hc_down_lo(const void* w, const void* xq, float* lo, float* inject, int n_in, int lr, int extra, int hc,
+                   int rows, void* stream);
+bool q4_hc_up_mean(const void* w, const float* lo, const float* xn, float* out, void* outq, unsigned* cnt, int n_embd,
+                   int hc, int lr, int rows, void* stream);
 /// conv4_silu + gdn_step's query/key norm and gates in one launch: x the convolution's input (x_stride floats a
 /// token: the qkv|z projection's rows), ba [beta | alpha] (2 * v_heads a token); qkv gets conv_dim a token, decay and
 /// share v_heads a token.  Snapshots as conv4_silu's.  Heads of 128.

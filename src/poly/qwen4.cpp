@@ -364,11 +364,18 @@ void Qwen4::assign_scratch() {
     if (const char* value = std::getenv("Q4_FUSE_GDN")) fuse_gdn_ = std::atoi(value) == 1;
     if (const char* value = std::getenv("Q4_FUSE_STATE")) fuse_state_ = std::max(0, std::atoi(value));
     if (const char* value = std::getenv("Q4_FUSE_Q8")) fuse_q8_ = std::atoi(value) == 1;
+    if (const char* value = std::getenv("Q4_FUSE_HC")) fuse_hc_ = std::atoi(value) == 1;
     // The fused launches' scratch is sized for the few tokens they take and allocated whether they are on or not,
     // so that switching them leaves the same room for experts (the same placement: an A/B of the same bits).
     const size_t few = std::min<size_t>(n, kStageRows);
     const int widest_q8 = std::max({d_inner_, n_head_ * head_dim_, n_ff_shexp_});
     gq_ = fbuf(kernels::native_q8_1_bytes(widest_q8) * few / sizeof(float) + 1);
+    if (!hc_fused_) xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * std::min<size_t>(n, 8) / sizeof(float) + 1);
+    if (scratch_ && !hc_cnt_) {
+        const size_t bytes = (size_t) (n_embd_ / 32 + 1) * sizeof(unsigned);
+        hc_cnt_ = (unsigned*) dmalloc(bytes, "the mixer's counters");
+        ck(cudaMemset(hc_cnt_, 0, bytes), "the mixer's counters");
+    }
     if (hc_fused_) {
         xhq_ = fbuf(kernels::native_q8_1_bytes((int) hcw) * n / sizeof(float) + 1);
         loq_ = fbuf(kernels::native_q8_1_bytes(lr_) * n / sizeof(float) + 1);
@@ -455,6 +462,18 @@ void Qwen4::assign_scratch() {
 void Qwen4::hc_mix(const Hc& h, float* r, float* out, float* inject, int n, const float* post_x,
                    const float* post_inject, void* out_q8) {
     const int extra = inject ? hc_ : 0;
+    // Q4_FUSE_HC (1 to 8 tokens, Q8_0 mixers): the norm with its Q8_1, the down product with lo/inject, the up
+    // product with the gated mean (and its Q8_1): ported from upstream 316008cc7's q4_gr_down_silu_quant and
+    // q4_gr_up_gate_mean_quant, transcribing our own Q8_0 product so the bits stay lin()'s.
+    const int hcw = hc_ * n_embd_;
+    if (fuse_hc_ && hc_cnt_ && xhq_ && n >= 1 && n <= 8 && h.down.type == 8 && h.up.type == 8 && h.down.scale == 1.0f &&
+        h.up.scale == 1.0f && hcw % 1024 == 0 && lr_ % 32 == 0 && lr_ <= 256 && n_embd_ % 32 == 0) {
+        q4_hc_post_norm_q8(post_x, post_inject, r, fp(h.norm), xh_, xhq_, n_embd_, hc_, n, rms_eps_, st_);
+        if (!q4_hc_down_lo(h.down.p, xhq_, lo_, inject, hcw, lr_, extra, hc_, n, st_) ||
+            !q4_hc_up_mean(h.up.p, lo_, xh_, out, out_q8, hc_cnt_, n_embd_, hc_, lr_, n, st_))
+            throw std::logic_error("qwen4exp: the fused mixer refused a shape it was checked for");
+        return;
+    }
     if (!hc_fused_) {
         if (post_x) q4_hc_post(post_x, post_inject, r, n_embd_, hc_, n, st_);
         q4_hc_norm(r, fp(h.norm), xh_, n_embd_, hc_, n, rms_eps_, st_);

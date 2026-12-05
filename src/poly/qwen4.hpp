@@ -151,6 +151,8 @@ private:
     bool fuse_gdn_ = false;  ///< Q4_FUSE_GDN: qkv|z and beta|alpha one product each, conv+norm+gates, out+gate+Q8_1
     int fuse_state_ = 0;     ///< Q4_FUSE_STATE=W: the GDN state update W warps a block, snapshots streamed (0: 32, plain)
     bool fuse_q8_ = false;   ///< Q4_FUSE_Q8: SwiGLU (shared and cached experts) and the attention's gate into Q8_1
+    bool fuse_hc_ = false;   ///< Q4_FUSE_HC: the mixer's down and up products with its reductions (3 launches, not 5)
+    unsigned* hc_cnt_ = nullptr;   ///< q4_hc_up_mean's counters
     void* gq_ = nullptr;     ///< the Q8_1 rows those fused launches write for the product after them
     float *fpz_ = nullptr, *fqkv_ = nullptr, *fgated_ = nullptr, *fba_ = nullptr, *fdec_ = nullptr, *fshr_ = nullptr;
     // PLE
