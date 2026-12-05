@@ -67,6 +67,8 @@ protected:
     void output_logits(const float* h, float* logits, int rows) override;
     bool output_in_vram() const override { return !head_short_; }
     void router_scores(const Layer& L, int n) override;
+    bool act_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, const ExpertScales& es) override;
+    bool merge_heads() const override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
@@ -81,6 +83,7 @@ private:
         Dev wo;
         // gated delta net
         Dev wqkv, wz, conv, dt, a, alpha, beta, o_norm;
+        Dev wqkvz, wba;   ///< the qkv|z and beta|alpha projections whole (the fused decode: one product each)
         float* past = nullptr;   ///< the convolution's: 3 * conv_dim
         float* s = nullptr;      ///< v_heads * s_dim * s_dim
         // attention
@@ -145,6 +148,14 @@ private:
     int64_t ring_top_ = 0;   ///< the draft block's ring: the positions written last end here (save_card_rows())
     int chunk_ = 1;          ///< tokens attend() takes at a time
     bool hc_fused_ = false;  ///< fuse the mixers' activation preparation and reductions
+    // Decode fusions ported from upstream 316008cc7 / eb5ff835a, each bit for bit the launches it replaces:
+    bool fuse_gdn_ = true;   ///< Q4_FUSE_GDN (default on): qkv|z and beta|alpha one product each, conv+norm+gates, out+gate+Q8_1
+    int fuse_state_ = 4;     ///< Q4_FUSE_STATE=W (default 4): the GDN state update W warps a block, snapshots streamed (0: 32, plain)
+    bool fuse_q8_ = true;    ///< Q4_FUSE_Q8 (default on): SwiGLU (shared and cached experts) and the attention's gate into Q8_1
+    bool fuse_hc_ = false;   ///< Q4_FUSE_HC: the mixer's down and up products with its reductions (3 launches, not 5)
+    unsigned* hc_cnt_ = nullptr;   ///< q4_hc_up_mean's counters
+    void* gq_ = nullptr;     ///< the Q8_1 rows those fused launches write for the product after them
+    float *fpz_ = nullptr, *fqkv_ = nullptr, *fgated_ = nullptr, *fba_ = nullptr, *fdec_ = nullptr, *fshr_ = nullptr;
     // PLE
     int ple_layer_ = -1, ngram_ = 0, per_gram_ = 0, ple_heads_ = 0, ple_dim_ = 0, ple_taps_ = 0;
     int32_t ple_eos_ = -1, ple_img_ = -1;

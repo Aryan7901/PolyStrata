@@ -351,6 +351,12 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
               float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
               bool sigmoid_gate = false);
+/// gdn_step()'s state update alone, from queries and keys already normed and the decay and share gdn_step()'s gates
+/// give: `warps` columns a block (32 is gdn_step()'s), snapshots stored streaming (__stcs) with `streamed`.  Heads of
+/// 128 values.  Bit for bit gdn_step()'s update.
+void gdn_state(const float* qkv, const float* decay, const float* share, float* s, float* out, int dim, int n_head,
+               int k_heads, int rows, void* stream, float* snap, size_t stride, unsigned snaps, int warps,
+               bool streamed);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

@@ -2451,7 +2451,7 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER>
+template <int PER, bool CS = false>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
@@ -2498,7 +2498,10 @@ gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ de
             const int i = lane + k * WARP;
             const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
             c[k] = n;
-            if (m) m[i] = n;
+            if (m) {
+                if constexpr (CS) __stcs(m + i, n);   // streamed: snapshots are written once and read rarely
+                else m[i] = n;
+            }
             o = __fmaf_rn(n, qa[k], o);
         }
         o = warp_sum(o);
@@ -4159,6 +4162,24 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     }
     if (sigmoid_gate) gdn_out_kernel<true><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
     else gdn_out_kernel<false><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+// gdn_step()'s state update alone (the norm, gates and output done elsewhere): `warps` columns a block, and with
+// `streamed` the snapshots stored with __stcs.  The same bits whatever the block: a warp a column either way.
+// Ported from upstream 316008cc7 (q4_gdn_state_reg_kernel's 128-thread blocks and streaming snapshot stores).
+void gdn_state(const float* qkv, const float* decay, const float* share, float* s, float* out, int dim, int n_head,
+               int k_heads, int rows, void* stream, float* snap, size_t stride, unsigned snaps, int warps,
+               bool streamed) {
+    if (dim != 4 * WARP) throw std::invalid_argument("gdn_state: heads of 128 values");
+    const int columns = std::clamp(warps, 1, std::min(dim, 1024 / WARP));
+    const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
+    const unsigned sn = snap ? snaps : 0u;
+    if (streamed)
+        gdn_state_reg_kernel<4, true><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, dim, n_head,
+                                                                         k_heads, rows, snap, stride, sn);
+    else
+        gdn_state_reg_kernel<4, false><<<blocks, threads, 0, cs(stream)>>>(qkv, decay, share, s, out, dim, n_head,
+                                                                          k_heads, rows, snap, stride, sn);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
