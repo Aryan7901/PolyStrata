@@ -4,6 +4,7 @@
 
 #include "kernels_qwen4.hpp"
 #include "runtime.hpp"
+#include "stage_copy.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/ngram/ple_reader.hpp"
@@ -168,6 +169,11 @@ void Qwen4::load_geometry() {
         const char* v = std::getenv("STRATA_QWEN4_KERNEL_TABLES");
         kernel_tables_ = !(v && v[0] == '0');
     }
+    // The staging ring with its stager thread (--stage-ring, Options::stage_ring) and streaming stores into the pinned
+    // staging buffers (STRATA_POLY_STREAM_STAGE): the same bits as without them, measured faster on every prompt here
+    // (par/qwen4-prompt.md).  --stage-ring 0 / STRATA_POLY_STAGE_RING=0 and STRATA_POLY_STREAM_STAGE=0 turn them off.
+    ring_default_ = true;
+    if (!std::getenv("STRATA_POLY_STREAM_STAGE")) stream_stage_ = stage_copy_streaming_available();
 #endif
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);

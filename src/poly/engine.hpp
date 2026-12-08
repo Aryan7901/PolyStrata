@@ -77,10 +77,11 @@ struct Options {
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
                                   ///< once a call; 0 (or no more than stage_mib): never; below 0: 2048 with the
                                   ///< 128 MiB default of stage_mib, else never
-    bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
+    int stage_ring = -1;          ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
-                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before; upstream 5bddf3729)
+                                  ///< (STRATA_POLY_STAGE_RING=0|1, --stage-ring 0|1; upstream 5bddf3729); below 0: the
+                                  ///< architecture's default (on for qwen4exp: the same bits, faster; else off)
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
@@ -1024,6 +1025,7 @@ protected:
                                                   ///< card (STRATA_POLY_READ_ROWS; 2: r_'s two halves, as before)
     size_t stage_rows_ = 0;                       ///< bytes of rows the lent staging map holds past the buffer
     float* stage_rows_at_ = nullptr;              ///< where (widen_stage(), read())
+    bool ring_default_ = false;                   ///< Options::stage_ring below 0 turns the ring on (load_geometry())
     bool ring_small_ = false;                     ///< stage_ring: a call alone that copies only the experts it routes
                                                   ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1)
     int read_min_ = -1;                           ///< a read of several calls goes layer by layer from this many tokens
