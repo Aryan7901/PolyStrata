@@ -3001,8 +3001,18 @@ void Engine::load(const Options& o) {
     if (block_ != dg_.get()) dg_.reset();
     hi_ = end_ < 0 ? n_layer_ : end_;
 
-    // STRATA_POLY_STAGE_RING=1: --stage-ring 1
+    if (opt_.stage_ring < 0) opt_.stage_ring = ring_default_ ? 1 : 0;   // the architecture's default (load_geometry())
+    // STRATA_POLY_STAGE_RING=0|1: --stage-ring 0|1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    // STRATA_POLY_FAST_READ=1: the switches below whose reads take other MMQ launches than before, so that their bits
+    // are the ones of another placement of the experts (rounding: stream-k), for each one not set on its own:
+    // STAGE_NEXT=1, STAGE_RING_SMALL=1, READ_ROWS=8, READ_MIN=256
+    if (const char* v = std::getenv("STRATA_POLY_FAST_READ"); v && *v && v[0] != '0') {
+        opt_.stage_next = true;
+        ring_small_ = true;
+        read_rows_card_ = 8;
+        read_min_ = 256;
+    }
     // STRATA_POLY_STAGE_ASYNC=0: the ring's copies on this thread, as upstream's (default: the stager's, ring_loop())
     if (const char* v = std::getenv("STRATA_POLY_STAGE_ASYNC"); v && *v) ring_async_ = v[0] != '0';
     if (const char* v = std::getenv("STRATA_POLY_STAGERS"); v && *v) stager_threads_ = std::clamp(std::atoi(v), 1, 32);
