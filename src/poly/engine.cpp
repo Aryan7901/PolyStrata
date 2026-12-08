@@ -5448,7 +5448,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // when the rows outgrow what it was sized for (head_key()).  A prompt's few tokens are not a window: they
     // leave no snapshots of the recurrent state, so their launches are others.
     bool replay = opt_.graphs && n <= opt_.window && (windowed_ || block_pass_ || n == 1) && !opt_.dump;
-    for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
+    for (int t = -picture_reach(); t < n && replay; ++t) replay = pos_ + t < 0 || !image_at(pos_ + t);
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key] && !graphs_full_) made[key] = record(work);

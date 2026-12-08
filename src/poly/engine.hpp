@@ -581,6 +581,9 @@ protected:
     /// The rotary position of a row of text: its place in the sequence, unless pictures before it took fewer
     /// positions than rows.
     virtual int64_t turn(int64_t row) const { return row; }
+    /// The rows before a call that its launches still turn by their own positions (Qwen4: a block's pooled key, at
+    /// its first row): a call with a picture's row among them is not recorded, as one with a picture's row is not.
+    virtual int picture_reach() const { return 0; }
     /// The buffers that hold a row a token, and pos(), moved `by` rows on (back, when negative): a call for one
     /// token then works in the place of another row of a window (run()).  An architecture adds its own buffers
     /// that a layer's head leaves for the layer's tail.

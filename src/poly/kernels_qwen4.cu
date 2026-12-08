@@ -530,7 +530,8 @@ __global__ void idx_store_kernel(const float* __restrict__ key, half* __restrict
 // One block a token of the call; the tokens that do not end a block of kpool have nothing to do.  dim threads.
 __global__ void idx_pool_kernel(const half* __restrict__ ring, int ring_rows, half* __restrict__ pool,
                                 const float* __restrict__ w, int dim, int kpool, int n_rot, float theta_scale,
-                                float eps, long long pos, const long long* __restrict__ at, int pool_ring) {
+                                float eps, long long pos, const long long* __restrict__ at, int pool_ring,
+                                long long shift, const int* __restrict__ thw, int sections) {
     __shared__ float part[32];
     __shared__ float vals[256];
     const long long last = (at ? *at : pos) + blockIdx.x;
@@ -552,7 +553,11 @@ __global__ void idx_pool_kernel(const half* __restrict__ ring, int ring_rows, ha
     const int half_rot = n_rot / 2;
     if (d < n_rot) {
         const int j = d < half_rot ? d : d - half_rot;
-        const float theta = float(first) * powf(theta_scale, float(j));
+        // the block's first row's rotary position: its row, moved by the pictures before it (`shift`, or a recorded
+        // launch's turn less its row), or its own place on the three axes (thw, a picture's row nearby)
+        const float p = thw ? float(thw[size_t(blockIdx.x) * 3 + (j % sections) % 3])
+                            : float(first + (at ? at[1] - at[0] : shift));
+        const float theta = p * powf(theta_scale, float(j));
         const float x0 = vals[j], x1 = vals[j + half_rot];
         y = d < half_rot ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
     }
@@ -1294,12 +1299,13 @@ void q4_idx_store(const float* key, uint16_t* ring, int ring_rows, int dim, int6
 }
 
 void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const float* w, int dim, int kpool, int n_rot,
-                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream, int pool_ring) {
+                 float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream, int pool_ring,
+                 int64_t shift, const int32_t* thw, int sections) {
     if (rows <= 0) return;
     if (dim > 256) throw std::invalid_argument("q4_idx_pool: keys of 256 values at most");
     idx_pool_kernel<<<rows, std::max(32, (dim + 31) / 32 * 32), 0, cs(stream)>>>(
         (const half*) ring, ring_rows, (half*) pool, w, dim, kpool, n_rot, theta_scale, eps, (long long) pos, at,
-        pool_ring);
+        pool_ring, (long long) shift, thw, sections);
     ck("q4_idx_pool");
 }
 

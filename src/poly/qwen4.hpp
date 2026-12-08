@@ -30,6 +30,8 @@ public:
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
+    /// Pictures: rows of the vision encoder (strata-vision with the model's mmproj), with M-RoPE positions.
+    bool sees() const override { return true; }
 
 protected:
     void load_geometry() override;
@@ -71,6 +73,8 @@ protected:
     void router_scores(const Layer& L, int n) override;
     bool act_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, const ExpertScales& es) override;
     bool merge_heads() const override;
+    int64_t turn(int64_t row) const override;
+    int picture_reach() const override { return kpool_ - 1; }
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
@@ -127,6 +131,20 @@ private:
     void dense_attend(Block& B, int64_t pos, int n, const long long* at = nullptr);
     void sparse_attend(Block& B, int64_t pos, int first, int n, const long long* at = nullptr);
     int dense_rows(int64_t pos, int n) const;
+    // Pictures' rotary positions (as Qwen35's): a row's three axes, a call's rows' axes when a picture's row is among
+    // them, and the axes of the first rows of the blocks a call's rows end, when a picture's row is near.
+    void turn_of(int64_t row, int32_t* thw) const;
+    const int32_t* turns(int64_t pos, int n, int64_t* first);
+    const int32_t* pool_turns(int64_t pos, int n, int64_t* shift);
+    struct Axes {
+        int32_t* dev = nullptr;
+        std::vector<int32_t> host;
+        int64_t pos = -1;
+        int n = 0;
+        uint64_t set = 0;
+    };
+    const int32_t* upload_axes(Axes& a, int64_t pos, int n, bool pool);
+    Axes axes_, pool_axes_;
     void ple(Block& B, int n);
     int32_t ple_token(int64_t row) const;
     template <class Before> void ple_rows_at(int64_t p, int32_t cur, const Before& before, int32_t* rows) const;

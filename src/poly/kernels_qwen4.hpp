@@ -85,9 +85,12 @@ void q4_idx_store(const float* key, uint16_t* ring, int ring_rows, int dim, int6
 /// For each position of the call that ends a block of kpool: the block's key, the mean of its kpool raw keys,
 /// RMS-normed with w, turned by the block's first position (NeoX pairs on the first n_rot values) and rounded to
 /// fp16, into pool[block] (pool[block % pool_ring] when pool_ring > 0: the keys of a ring of blocks).
+/// The first position's rotary position is its row plus `shift` (a recorded launch: plus at[1] - at[0], its turn less
+/// its row), or, with thw, the three axes' positions thw[3 * t ..] for the call's token t that ends the block
+/// (pair j on axis (j % sections) % 3): pictures before the block, or among its rows.
 void q4_idx_pool(const uint16_t* ring, int ring_rows, uint16_t* pool, const float* w, int dim, int kpool, int n_rot,
                  float theta_scale, float eps, int64_t pos, const long long* at, int rows, void* stream,
-                 int pool_ring = 0);
+                 int pool_ring = 0, int64_t shift = 0, const int32_t* thw = nullptr, int sections = 1);
 /// score[t][b] = scale * sum_h relu(q[t][h] . pool[b]) for the blocks b complete at token t ((pos + t + 1) / kpool of
 /// them); a token's scores start score_stride apart.  q: n_head * dim a token, dim 128.
 /// With `at` (a recorded launch) the first token's position is what the card holds there, and the launch covers

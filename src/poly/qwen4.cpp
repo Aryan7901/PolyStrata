@@ -609,6 +609,8 @@ Qwen4::~Qwen4() {
         ple_io_->close();
     }
     if (head_host_) cudaFreeHost(head_host_);
+    if (axes_.dev) cudaFree(axes_.dev);
+    if (pool_axes_.dev) cudaFree(pool_axes_.dev);
     for (HostKv& h : host_kv_) {
         if (h.pinned) cudaHostUnregister(h.base);
         munmap(h.base, h.reserved);
@@ -917,9 +919,11 @@ void Qwen4::gdn(Block& B, int n) {
 // The rows n tokens from position `pos` leave in an attention layer's caches: each head group's key, normed and
 // turned by the position, and its value.  xn_ and xq_ hold the layer's input.
 void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
+    int64_t first = pos;
+    const int32_t* axes = at ? nullptr : turns(pos, n, &first);
     lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, sections_, at ? at + 1 : nullptr);
+    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
+                   nullptr, axes, sections_, at ? at + 1 : nullptr);
     lin(B.wv, xn_, v_, n, xq_);
     const int w = n_kv_ * head_dim_;
     if (B.kv_ring) {   // the draft block's ring: up to two runs of rows
@@ -970,8 +974,83 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
 void Qwen4::qsa_store(Block& B, int64_t pos, int n, const long long* at) {
     lin(B.ik, xn_, ikr_, n);
     q4_idx_store(ikr_, B.ring, ring_, idx_dim_, pos, at, n, st_);
+    int64_t shift = 0;
+    const int32_t* thw = at ? nullptr : pool_turns(pos, n, &shift);
     q4_idx_pool(B.ring, ring_, B.pool, fp(B.ik_norm), idx_dim_, kpool_, n_rot_, theta_scale_, rms_eps_, pos, at, n,
-                st_, B.kv_ring / kpool_);
+                st_, B.kv_ring / kpool_, shift, thw, sections_);
+}
+
+// A row's position on the rotary embedding's three axes, as llama.cpp's mtmd counts them for Qwen's M-RoPE (and
+// Qwen35::turn_of()): text has the same on all three and counts up; a picture's rows share the position the picture
+// starts at on the first axis and add their line on the second and their column on the third; the text after a
+// picture goes on max(lines, columns) positions later.
+void Qwen4::turn_of(int64_t row, int32_t* thw) const {
+    int64_t skipped = 0;   // the rows before this one that took no position of their own
+    for (const Image& im : images_) {
+        if (row < im.at) break;
+        if (row < im.at + im.n) {
+            const int64_t p = im.at - skipped, j = row - im.at;
+            thw[0] = (int32_t) p;
+            thw[1] = (int32_t) (p + j / im.nx);
+            thw[2] = (int32_t) (p + j % im.nx);
+            return;
+        }
+        skipped += im.n - std::max(im.nx, im.n / im.nx);
+    }
+    thw[0] = thw[1] = thw[2] = (int32_t) (row - skipped);
+}
+
+int64_t Qwen4::turn(int64_t row) const {
+    if (images_.empty()) return row;
+    int32_t thw[3];
+    turn_of(row, thw);
+    return thw[0];
+}
+
+// A call's rows' axes (pool: the axes of the first row of the block each row ends) on the card, made again only
+// for another call or other pictures.
+const int32_t* Qwen4::upload_axes(Axes& a, int64_t pos, int n, bool pool) {
+    if (a.pos == pos && a.n == n && a.set == images_set_) return a.dev;
+    if (!a.dev) ck(cudaMalloc(&a.dev, (size_t) rows_ * 3 * sizeof(int32_t)), "rotary positions");
+    if (n > rows_) throw std::logic_error("qwen4exp: a call's rotary positions outgrow their buffer");
+    a.host.assign((size_t) n * 3, 0);
+    for (int t = 0; t < n; ++t) {
+        const int64_t row = pool ? pos + t - (kpool_ - 1) : pos + t;
+        if (row >= 0) turn_of(row, a.host.data() + (size_t) t * 3);
+    }
+    // the launches that read the positions of the call before this one have to be through
+    ck(cudaStreamSynchronize(cs(st_)), "rotary positions");
+    ck(cudaMemcpy(a.dev, a.host.data(), (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice), "rotary positions");
+    a.pos = pos;
+    a.n = n;
+    a.set = images_set_;
+    return a.dev;
+}
+
+// The rotary positions of n rows from row `pos`.  Rows of text alone count up from *first, and the result is null
+// (always, for a sequence without pictures).  With a picture's rows among them: each row's three axes, on the card.
+const int32_t* Qwen4::turns(int64_t pos, int n, int64_t* first) {
+    *first = pos;
+    if (images_.empty()) return nullptr;
+    *first = turn(pos);
+    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+        return im.at < pos + n && im.at + im.n > pos;
+    });
+    return pictures ? upload_axes(axes_, pos, n, false) : nullptr;
+}
+
+// The positions of the first rows of the blocks n rows from `pos` end, for their pooled keys: each the row moved by
+// *shift, and a null result, unless a picture's row lies among them or the kpool - 1 rows before them.
+const int32_t* Qwen4::pool_turns(int64_t pos, int n, int64_t* shift) {
+    *shift = 0;
+    if (images_.empty()) return nullptr;
+    const int64_t lo = pos - (kpool_ - 1);
+    const bool pictures = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+        return im.at < pos + n && im.at + im.n > lo;
+    });
+    if (pictures) return upload_axes(pool_axes_, pos, n, true);
+    *shift = turn(pos) - pos;
+    return nullptr;
 }
 
 // Of n tokens from position pos, how many attend to every row (dense_last_ and before).
@@ -1024,9 +1103,11 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
     const long long* a0 = at ? at + 2 * first : nullptr;   // at_ holds a (position, turn) pair a token
     const size_t hq = (size_t) n_head_ * head_dim_, iw = (size_t) idx_heads_ * idx_dim_;
     const int n_top = idx_top_k_ / kpool_;
+    int64_t t0 = pos;
+    const int32_t* axes = a0 ? nullptr : turns(pos, first + n, &t0);
     lin(B.iq, xn_ + (size_t) first * n_embd_, iqr_, n);
-    head_norm_rope(iqr_, idx_dim_, fp(B.iq_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, p0, n, rms_eps_,
-                   st_, nullptr, nullptr, sections_, a0 ? a0 + 1 : nullptr);
+    head_norm_rope(iqr_, idx_dim_, fp(B.iq_norm), iq_, idx_dim_, idx_heads_, n_rot_, theta_scale_, t0 + first, n,
+                   rms_eps_, st_, nullptr, axes ? axes + (size_t) 3 * first : nullptr, sections_, a0 ? a0 + 1 : nullptr);
     const float iscale = 1.f / std::sqrt((float) idx_dim_);
     if (a0 && n > score_rows_) throw std::logic_error("qwen4exp: a recorded call has more tokens than the scores hold");
     if (B.kv_ring) {
@@ -1081,9 +1162,11 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
 void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the positions from the card
+    int64_t first = pos;
+    const int32_t* axes = at ? nullptr : turns(pos, n, &first);
     lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n, rms_eps_,
-                   st_, nullptr, nullptr, sections_, at ? at + 1 : nullptr);
+    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n, at);
     qsa_store(B, pos, n, at);
     // While a token's blocks all fit in the budget, every one is picked and its attention is plain causal
