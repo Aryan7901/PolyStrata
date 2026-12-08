@@ -169,10 +169,13 @@ void Qwen4::load_geometry() {
         const char* v = std::getenv("STRATA_QWEN4_KERNEL_TABLES");
         kernel_tables_ = !(v && v[0] == '0');
     }
-    // The staging ring with its stager thread (--stage-ring, Options::stage_ring) and streaming stores into the pinned
-    // staging buffers (STRATA_POLY_STREAM_STAGE): the same bits as without them, measured faster on every prompt here
-    // (par/qwen4-prompt.md).  --stage-ring 0 / STRATA_POLY_STAGE_RING=0 and STRATA_POLY_STREAM_STAGE=0 turn them off.
+    // The staging ring with its stager thread (--stage-ring, Options::stage_ring), for a lone call too with the
+    // narrow buffer's own rounds (STRATA_POLY_STAGE_RING_SMALL=2), and streaming stores into the pinned staging
+    // buffers (STRATA_POLY_STREAM_STAGE): the same bits as without them, measured faster on every prompt here
+    // (par/qwen4-prompt.md).  --stage-ring 0 / STRATA_POLY_STAGE_RING=0, STRATA_POLY_STAGE_RING_SMALL=0 and
+    // STRATA_POLY_STREAM_STAGE=0 turn them off.
     ring_default_ = true;
+    ring_small_ = 2;
     if (!std::getenv("STRATA_POLY_STREAM_STAGE")) stream_stage_ = stage_copy_streaming_available();
 #endif
     // this architecture puts no limit on a SwiGLU's inputs
