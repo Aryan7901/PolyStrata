@@ -1305,6 +1305,67 @@ def parse_inkling_tool_call(body: str, schema: dict | None = None) -> list[ToolC
     return [ToolCall(name=obj["name"], arguments=args if isinstance(args, dict) else {})]
 
 
+# An inline `<tool_call>` inside a quotation is the model quoting the tag ('The tag is "<tool_call><function=x>"'), not a
+# call: opened, it never ended and took the rest of the reply with it.  The quotes of a line, as upstream's server
+# reads them (b0dfd3792, 461eeedf3: _line_state): ASCII double quotes that open after a non-word character and close
+# unescaped, single quotes likewise but not an apostrophe between two letters ("it's"), and CJK quotation marks by
+# depth (’ between two letters is an apostrophe); nothing inside inline code counts.
+_QUOTE_OPEN = {"\u201c": 0, "\u2018": 1, "\u300c": 2, "\u300e": 3, "\u300a": 4}
+_QUOTE_CLOSE = {"\u201d": 0, "\u2019": 1, "\u300d": 2, "\u300f": 3, "\u300b": 4}
+
+
+def _ascii_word(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _escaped(line: str, i: int) -> bool:
+    """line[i] follows an odd run of backslashes."""
+    k = i - 1
+    while k >= 0 and line[k] == "\\":
+        k -= 1
+    return (i - 1 - k) % 2 == 1
+
+
+def in_quote(line: str) -> bool:
+    """The text of a line so far leaves its next character inside a quotation (see above)."""
+    dq = sq = False
+    depth = [0, 0, 0, 0, 0]
+    span, i, n = 0, 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "`":                       # inline code: a run of backticks opens it, the same run closes it
+            j = i + 1
+            while j < n and line[j] == "`":
+                j += 1
+            run = j - i
+            span = run if span == 0 else 0 if run == span else span
+            i = j
+            continue
+        if span == 0:
+            if ch == '"' and not sq:
+                if dq:
+                    dq = _escaped(line, i)
+                elif i == 0 or not _ascii_word(line[i - 1]):
+                    dq = True
+            elif ch == "'" and not dq:
+                prev_word = i > 0 and _ascii_word(line[i - 1])
+                next_word = i + 1 < n and _ascii_word(line[i + 1])
+                if sq:
+                    sq = _escaped(line, i) or (prev_word and next_word)
+                elif not prev_word:
+                    sq = True
+            elif not dq and not sq:
+                if ch in _QUOTE_OPEN:
+                    depth[_QUOTE_OPEN[ch]] += 1
+                elif ch in _QUOTE_CLOSE and depth[_QUOTE_CLOSE[ch]]:
+                    prev_word = i > 0 and _ascii_word(line[i - 1])
+                    next_word = i + 1 < n and _ascii_word(line[i + 1])
+                    if ch != "\u2019" or not (prev_word and next_word):
+                        depth[_QUOTE_CLOSE[ch]] -= 1
+        i += 1
+    return dq or sq or any(depth)
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1796,8 +1857,11 @@ class OutputParser:
                 snap = (self.fence, self.line, self.ticks)
                 self._track(self.buf[:i])
                 in_code = self._in_code()
+                # an inline one inside a quotation on its line is the tag quoted (unless a call just ended there)
+                cur = self.line
+                quoted = bool(cur.strip()) and not cur.rstrip().endswith(CALL_END) and in_quote(cur)
                 self.fence, self.line, self.ticks = snap
-                if in_code:
+                if in_code or quoted:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
