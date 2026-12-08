@@ -394,6 +394,7 @@ struct Session {
         int64_t guess_n[strata::spec::DraftPolicy::kMaxT] = {};
         double prompt_ms = 0, decode_ms = 0;
         const char* finish = "length";
+        strata::poly::Stats at_decode;   // the engine's counts when the answer began (the decode's are the rest)
     };
 
     // Reads the prompt and generates.  on_token gets every token, the end-of-sequence one included.  The rows of
@@ -494,6 +495,7 @@ struct Session {
         if (std::strcmp(r.finish, "cancel") == 0) return r;
 
         t0 = Clock::now();
+        r.at_decode = engine.stats();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         if (look) {
@@ -1402,6 +1404,17 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
                  st.route_wait_ms / (double) std::max<int64_t>(st.tokens, 1), (long long) st.swapped_experts,
                  (long long) st.tail_experts, (long long) r.guessed_right, (long long) r.guessed,
                  (long long) st.igpu_experts);
+    {   // the answer's share of the counts: where a generated token's time went on the host
+        const double n_tok = (double) std::max<int64_t>(r.produced - 1, 1), ms = r.decode_ms / n_tok;
+        const double gpu = (double) (st.gpu_experts - r.at_decode.gpu_experts) / n_tok;
+        const double cpu = (double) (st.cpu_experts - r.at_decode.cpu_experts) / n_tok;
+        double guess = 0;
+        for (int i = 0; i < strata::spec::DraftPolicy::kMaxT; ++i) guess += r.guess_ms[i];
+        std::fprintf(stderr, "decode profile: %.3f ms a token; host in cpu_experts() %.3f, waiting for the router %.3f, "
+                     "drafting %.3f ms a token; experts a token %.1f from VRAM, %.1f on the CPU; %lld rounds\n", ms,
+                     (st.cpu_ms - r.at_decode.cpu_ms) / n_tok, (st.route_wait_ms - r.at_decode.route_wait_ms) / n_tok,
+                     guess / n_tok, gpu, cpu, (long long) r.rounds);
+    }
     std::fprintf(stderr, "experts in VRAM at the end: %d of %d (%.2f GiB), %lld MiB of VRAM free\n",
                  ss.engine.cached_experts(), ss.engine.total_experts(), ss.engine.cached_gib(),
                  (long long) ss.engine.vram_free_mib());
