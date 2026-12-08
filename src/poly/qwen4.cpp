@@ -767,9 +767,13 @@ void Qwen4::ple_gather(int n) {
     const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) ple_type_)->to_float;
     const size_t row_f = (size_t) ple_heads_ * ple_dim_;
     if (ple_io_) {
+        // The newest read that holds the rows first.  A window's first half (halves) lies inside the last window's
+        // positions too, whose tokens after the ones taken were other guesses: their rows are not this call's.
         PleRead* r = nullptr;
-        for (PleRead& c : ple_reads_)
+        for (int q = 0; q < 2 && !r; ++q) {
+            PleRead& c = ple_reads_[ple_next_ ^ 1 ^ q];
             if (c.pos >= 0 && c.pos <= pos_ && pos_ + n <= c.pos + c.n) r = &c;
+        }
         if (!r) {   // not asked for yet: a read()'s first call, or a call that did not go through run()
             ple_issue(pos_, tok_, n);
             r = &ple_reads_[ple_next_ ^ 1];
