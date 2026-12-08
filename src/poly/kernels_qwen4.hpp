@@ -99,29 +99,38 @@ void q4_idx_score(const float* q, const uint16_t* pool, float* score, int score_
 /// sel[i] = (sel[i] + add) % ring for i < n: a selection of cells counted from a later block, as the rows of a ring.
 void q4_sel_ring(int32_t* sel, int n, int64_t add, int ring, void* stream);
 /// Attention of `rows` tokens over the cache rows each one picked: token t's list is sel[t * sel_stride ...], n_top *
-/// kpool rows and then the (pos + t + 1) % kpool rows of its own incomplete block.  The caches are fp16 (kc, vc) or
-/// q8_0 (kq, vq codes not null), kv_heads * dim values a row; any row may be read.  part: scratch of rows * n_head *
-/// splits * (dim + 2) floats when splits > 1.  out: n_head * dim a token.
+/// kpool rows and then the (pos + t + 1) % kpool rows of its own incomplete block.  The caches are fp16 (kc, vc),
+/// q8_0 (kq, vq codes not null) or NVFP4 (k4, v4 not null: kv_nvfp4_row_bytes(kv_heads, dim) bytes a row,
+/// qwen4_kv_nvfp4.hpp), kv_heads * dim values a row; any row may be read.  sel null (NVFP4 only): token t attends to
+/// every row 0 .. pos + t (QSA up to its dense limit).  part: scratch of rows * n_head * splits * (dim + 2) floats
+/// when splits > 1.  out: n_head * dim a token.  An NVFP4 read is the fp16 read of the same values bit for bit.
 void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                    int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
-                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at = nullptr);
+                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at = nullptr,
+                   const uint8_t* k4 = nullptr, const uint8_t* v4 = nullptr);
 size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim);
 /// q4_sel_attend() for a prompt batch (no splits, no `at`): tiles of q4_tile_tokens() consecutive tokens attend
 /// together over the union of their picked blocks, each row masked to its own token's picks and causally, on the
 /// tensor cores (the queries and the softmax weights as halves, q8_0 codes exact).  masks: q4_tile_mask_bytes() bytes
 /// of scratch; list: tiles * q4_tile_list_stride() ints; count: tiles ints.  False, with nothing enqueued, for a
-/// shape it does not take (8 query heads a key head, heads of 256) or masks too small.
+/// shape it does not take (8 query heads a key head, heads of 256) or masks too small.  k4/v4 and sel null: as
+/// q4_sel_attend()'s (NVFP4 caches decoded to their exact halves; dense up to as many blocks as a list holds).
 bool q4_sel_attend_tiles(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int n, unsigned char* masks,
                          size_t mask_bytes, int32_t* list, int* count, float* out, int dim, int n_head, int kv_heads,
-                         float scale, void* stream);
+                         float scale, void* stream, const uint8_t* k4 = nullptr, const uint8_t* v4 = nullptr);
+/// --kv nvfp4: `rows` tokens' K or V rows (kv_heads * dim floats a token, heads of 256) into an NVFP4 cache
+/// (kv_nvfp4_row_bytes(kv_heads, dim) bytes a row) at row pos + t, or *at + t with `at` (a recorded launch), modulo
+/// ring when ring > 0.  vLLM's rule, the bytes of kv_nvfp4_quantize_head_host().
+void q4_store_fp4(const float* x, uint8_t* cache, int dim, int kv_heads, int64_t pos, const long long* at, int rows,
+                  int ring, void* stream);
 size_t q4_tile_mask_bytes(int rows, int max_context, int kpool);
 
 // ---- --kv-host: the attention caches in pinned host memory, and a VRAM cache of the blocks QSA picks
 
 /// A layer's VRAM cache of whole blocks of kpool rows, by block: `slots` blocks (each kept until a call picks
 /// `slots` others) and `tails` more, one a token of a call for the rows of its own incomplete block.  Its rows are
-/// Q8_0 as the host cache's (kc/ks, vc/vs: (slots + tails) * kpool rows).  slot_of: a block's slot or -1, one a block
+/// Q8_0 as the host cache's (kc/ks, vc/vs: (slots + tails) * kpool rows), or NVFP4 (kc/vc only).  slot_of: a block's slot or -1, one a block
 /// of the context; want: a block's last call that missed it; owner/stamp: a slot's block and last call; ctr: the
 /// call count, the call's misses, the clock hand; misses: a call's missed blocks.
 struct Q4HostCache {
@@ -138,12 +147,13 @@ void q4_hc_invalidate(const Q4HostCache& c, int kpool, int64_t pos, const long l
 /// cache (hk, hv: row_n values a row), and the lists rewritten as rows of the VRAM cache, in the same order: a token
 /// then reads the same values from c's caches that it read from the host's.  Needs rows <= c.tails and
 /// rows * n_top <= c.slots.
+/// fp4: the caches are NVFP4 rows (codes only, kv_nvfp4_row_bytes() a row of row_n values; scales unused).
 void q4_hc_resolve(const Q4HostCache& c, int32_t* sel, int sel_stride, int n_top, int kpool, int64_t pos,
-                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream);
+                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream, bool fp4 = false);
 /// Rows [pos, pos + rows) of the host cache that are below `mrows`, copied to the same rows of the VRAM mirror m
 /// (the rows every token up to QSA's dense limit attends to).
 void q4_hc_mirror(Kvq8 hk, Kvq8 hv, int8_t* mkc, uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, int64_t pos,
-                  const long long* at, int rows, int mrows, void* stream);
+                  const long long* at, int rows, int mrows, void* stream, bool fp4 = false);
 int q4_tile_list_stride(int n_top);
 int q4_tile_tokens();
 
