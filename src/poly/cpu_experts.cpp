@@ -24,6 +24,10 @@ namespace {
 // idle at the end of every layer: 64 rows gave Tiel's 512-row experts 8 tasks each, and its down products 32 tasks.
 constexpr int kRowsPerTask = 32;   // 16 and 24 were within noise of it for Inkling (2026-11-21)
 constexpr int kRowsPerDownTask = 16;
+constexpr int kRowsStep = 4;       // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
+// Up to this many rows' activations are quantized by the caller's thread.  ggml's Q8_K quantizer is scalar (and
+// IQ4_XS adds its ReadyK4): with 3 or 4 rows here a call lost more than the workers' round it saved (cpubench4).
+constexpr int kRowsOnCaller = 1;
 constexpr int kSpinsBeforeSleep = 20000;   // STRATA_WORKER_IDLE=pause: the old count of pause instructions
 
 // An idle worker stays ready this long before it sleeps in posted_.wait().  A decode's calls come a few hundred
@@ -45,6 +49,15 @@ const bool kOldIdle = [] {
 }();
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
+
+// A call in two rounds of the workers, not four (upstream 7cee9a5e8): a few tokens' activations quantized on the
+// calling thread, each expert's h quantized by the task that finishes its gate and up rows, and gate and up's tasks
+// sized for about four a thread.  The products, the quantizers and every sum's order are the same.
+// STRATA_CPU_ROUNDS=4: the four rounds as before (activations, gate and up, h, down).
+std::atomic<bool> g_two_rounds{[] {
+    const char* s = std::getenv("STRATA_CPU_ROUNDS");
+    return !(s && std::atoi(s) == 4);
+}()};
 
 // cpu_experts_use_ggml(): every product through ggml-cpu's dot products
 std::atomic<bool> g_use_ggml{[] {
@@ -325,8 +338,8 @@ const Dots* dots() {
 
 }  // namespace
 
-Workers::Workers(int threads) {
-    for (int i = 1; i < threads; ++i) th_.emplace_back([this] { loop(); });
+Workers::Workers(int threads) : busy_((size_t) std::max(threads - 1, 0)) {
+    for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { loop(i - 1); });
 }
 
 Workers::~Workers() {
@@ -337,31 +350,34 @@ Workers::~Workers() {
 }
 
 // Whether it ran a task.  next is read before it is counted up, so it stops near n however often a worker comes
-// back to a batch whose tasks are taken.
+// back to a batch whose tasks are taken.  The tasks it ran come off left together, once it finds no more.
 bool Workers::drain(Batch& b) {
-    bool ran = false;
+    int ran = 0;
     while (b.next.load(std::memory_order_relaxed) < b.n) {
         const int i = b.next.fetch_add(1, std::memory_order_relaxed);
         if (i >= b.n) break;
         in_task = true;
         (*b.fn)(i);
         in_task = false;
-        b.left.fetch_sub(1, std::memory_order_release);
-        ran = true;
+        ++ran;
     }
-    return ran;
+    if (ran) b.left.fetch_sub(ran, std::memory_order_release);
+    return ran > 0;
 }
 
 // A worker with nothing to do only reads posted_: a write by each of them, every turn of the loop, kept run() from
-// ever seeing users_ at zero for long.  When a batch has been posted since the worker last looked, it counts itself
-// in users_ and reads cur_ again before it uses it, so run() can tell when nobody holds its Batch any more.
+// ever seeing its Batch free for long.  When a batch has been posted since the worker last looked, it raises its
+// Busy mark and reads cur_ again before it uses it, so run() can tell when nobody holds its Batch any more: the mark
+// is stored and cur_ loaded in that order, and run() stores cur_ and loads the marks in that order (all seq_cst), so
+// either the worker finds cur_ empty or run() finds the mark up.
 //
 // A batch stays posted after its last task is taken, until run() takes it down, and run() cannot while it has no
 // CPU.  That happens with more threads than the system runs: a laptop that parks cores under load makes that of
 // any count.  So a worker that found no task in what is posted leaves it alone: it pauses, then sleeps, until
 // posted_ moves.  Going round the finished batch instead, the workers kept run() off the CPU for the rest of
 // their time slices, every batch.
-void Workers::loop() {
+void Workers::loop(int wi) {
+    std::atomic<int>& busy = busy_[(size_t) wi].on;
     int idle = 0;
     std::chrono::steady_clock::time_point idle_since{};
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
@@ -371,10 +387,10 @@ void Workers::loop() {
             // cur_ is set before posted_ counts: the batch of `now` is there, or a later one, or it is done
             bool ran = false;
             if (cur_.load(std::memory_order_acquire)) {
-                users_.fetch_add(1);
+                busy.store(1);
                 Batch* b = cur_.load();
                 if (b) ran = drain(*b);
-                users_.fetch_sub(1);
+                busy.store(0, std::memory_order_release);
             }
             if (ran) {
                 idle = 0;
@@ -428,10 +444,12 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
     drain(b);
     cur_.store(nullptr);   // every task is taken: a worker that comes now has nothing to find
     while (b.left.load(std::memory_order_acquire) != 0) _mm_pause();
-    while (users_.load() != 0) _mm_pause();
+    for (Busy& w : busy_)
+        while (w.on.load() != 0) _mm_pause();
 }
 
 void cpu_experts_use_ggml(bool on) { g_use_ggml.store(on); }
+void cpu_experts_two_rounds(bool on) { g_two_rounds.store(on); }
 #if defined(STRATA_CPU_DOTS)
 void cpu_experts_use_rows(bool on) { g_rows.store(on); }
 #else
@@ -482,6 +500,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                  int n_embd, int n_ff, const float* x, float limit, const Act& fn, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait) {
     const bool timed = prof_on && rows == 1 && n <= 8 && !late;
+    const bool kTwoRounds = g_two_rounds.load(std::memory_order_relaxed);
     PClock::time_point pt[5];
     if (timed) pt[0] = PClock::now();
     init_once();
@@ -504,16 +523,25 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (own_act) act_u.resize((size_t) rows * au_bytes);
     hq.resize((size_t) n * h_bytes);
     h.resize((size_t) n * n_ff);
-    // ggml's quantizers for the activations are scalar: microseconds a row, which on one thread kept the others
-    // waiting, here and before the down products
+    // ggml's quantizers for the activations are scalar: a few microseconds a row.  Many rows on one thread kept the
+    // others waiting; one is done here (kTwoRounds), where sharing it out cost a round of the workers.
     uint8_t* actp = act.data();
     const auto act_from = traits(tg->vec_dot_type)->from_float;
-    workers.run(rows, [&](int t) { act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd); });
-    uint8_t* actup = actp;
-    if (own_act) {
-        actup = act_u.data();
-        const auto au_from = traits(tu->vec_dot_type)->from_float;
-        workers.run(rows, [&](int t) { au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd); });
+    uint8_t* actup = own_act ? act_u.data() : actp;
+    const auto au_from = own_act ? traits(tu->vec_dot_type)->from_float : nullptr;
+    if (kTwoRounds) {
+        const auto quantize = [&](int t) {
+            act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd);
+            if (own_act) au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd);
+        };
+        if (rows <= kRowsOnCaller)
+            for (int t = 0; t < rows; ++t) quantize(t);
+        else
+            workers.run(rows, quantize);
+    } else {
+        workers.run(rows, [&](int t) { act_from(x + (size_t) t * n_embd, actp + (size_t) t * a_bytes, n_embd); });
+        if (own_act)
+            workers.run(rows, [&](int t) { au_from(x + (size_t) t * n_embd, actup + (size_t) t * au_bytes, n_embd); });
     }
     const size_t au_step = own_act ? au_bytes : a_bytes;
 #if defined(STRATA_CPU_DOTS)
@@ -595,7 +623,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const int* byp = by.data();
     const int* runp = run.data();
     const int* orderp = order.data();
-    const int gu_tasks = (n_ff + kRowsPerTask - 1) / kRowsPerTask;
+    // Rows a task: about four tasks a thread (kTwoRounds), so the last round leaves few threads idle.  At 32 rows a
+    // Qwen4 expert (512 rows) was 16 tasks: one expert on 13 threads took two rounds, the second mostly idle.
+    int per = kRowsPerTask;
+    if (kTwoRounds) {
+        per = (n_run * n_ff) / (4 * std::max(workers.threads(), 1));
+        per = std::clamp(per - per % kRowsStep, kRowsStep, kRowsPerTask);
+    }
+    const int gu_tasks = (n_ff + per - 1) / per;
+    // The task that finishes an expert's run quantizes its uses' h for the down products (kTwoRounds): a round of the
+    // workers less than doing it after all of them.
+    uint8_t* hqp = hq.data();
+    const auto hq_from = traits(td->vec_dot_type)->from_float;
+    static thread_local std::vector<std::atomic<int>> left_of;
+    if (left_of.size() < (size_t) n_run) left_of = std::vector<std::atomic<int>>((size_t) n_run);
+    for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
+    std::atomic<int>* leftp = left_of.data();
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
     const bool fine = timed && n <= 2;
     double mw_us = 0;
@@ -628,7 +671,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const int u = orderp[t / gu_tasks], i0 = runp[u], i1 = runp[u + 1];
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
-        const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
+        const int r0 = (t % gu_tasks) * per, r1 = std::min(n_ff, r0 + per);
         // a use's gate and up values into its h, by the layer's activation
         const auto put = [&](int j, int r, float g, float u) {
             g *= e.gate_scale;
@@ -704,6 +747,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 put(j, r, g, u);
             }
         }
+        // the last of the run's tasks sees every other one's rows (release by each, acquire by the last)
+        if (kTwoRounds && leftp[u].fetch_sub(1, std::memory_order_acq_rel) == 1)
+            for (int i = i0; i < i1; ++i) {
+                const int j = byp[i];
+                hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
+            }
     });
     if (timed) pt[2] = PClock::now();
     if (fine) {
@@ -725,9 +774,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         prof.tail[n] += ends.back() - ends[ends.size() / 2];
         prof.busy_avg[n] += ba / busys.size();
     }
-    uint8_t* hqp = hq.data();
-    const auto hq_from = traits(td->vec_dot_type)->from_float;
-    workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
+    if (!kTwoRounds) workers.run(n, [&](int j) { hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff); });
 #if defined(STRATA_CPU_DOTS)
     if (d_k == kFp4) {
         ready_h.resize((size_t) n * nb_d);

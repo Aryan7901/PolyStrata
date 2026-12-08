@@ -5,6 +5,7 @@
 //   (a) the call with the several-rows products against the same call with them off (a token at a time);
 //   (b) each token's output against a call of that token alone (rows = 1, the one-row products: for a Q6_K down row
 //       ggml's own product, which the engine uses for one row).
+//   (c) the call in the four rounds of the workers it took before (cpu_experts_two_rounds(false)).
 // Every output value must have the same bits.  No GPU.
 //
 // usage: poly_cpu_rows_test   (exit 0: no value differs)
@@ -85,7 +86,7 @@ int main() {
         std::uniform_int_distribution<int> pick(0, experts - 1);
         std::uniform_real_distribution<double> coin(0.0, 1.0);
         long long pair_bad = 0, pair_values = 0, together = 0;
-        for (int rows = 2; rows <= 8; ++rows) {
+        for (int rows = 1; rows <= 8; ++rows) {
             for (const double share : {1.0, 0.6, 0.25}) {
                 for (int rep = 0; rep < 3; ++rep) {
                     // each token's n_used distinct experts: token 0's at random, the others' token 0's k-th or another
@@ -113,6 +114,13 @@ int main() {
                     cpu_experts_use_rows(false);
                     cpu_experts(workers, ex.data(), n, rows, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, off.data());
                     cpu_experts_use_rows(true);
+                    // the four rounds of the workers as before (cpu_experts_two_rounds(false)), the same bits
+                    std::vector<float> four(n_out);
+                    cpu_experts_two_rounds(false);
+                    cpu_experts(workers, ex.data(), n, rows, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, four.data());
+                    cpu_experts_two_rounds(true);
+                    pair_bad += differ(on.data(), four.data(), n_out);
+                    pair_values += (long long) n_out;
                     for (int t = 0; t < rows; ++t) {
                         std::vector<CpuExpert> mine(ex.begin() + (ptrdiff_t) t * n_used,
                                                     ex.begin() + (ptrdiff_t) (t + 1) * n_used);
