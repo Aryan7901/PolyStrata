@@ -670,8 +670,18 @@ protected:
     void* record(F&& work);
     void moe_rows(Layer& L, int il, int n);
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
+    /// stage()'s copy alone, without its bookkeeping of what the buffer holds: the ring's stager runs it.
+    void stage_copy(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, size_t at);
     bool ring_plan(int* half);
     void drop_ring_next();
+    /// STRATA_POLY_STAGE_ASYNC (on with the ring): the ring's copies are a thread's of their own (ring_loop()), so this
+    /// thread does not copy the experts into the pinned buffers while the card waits for its next launches.
+    void ring_push(const Layer& L, const int32_t* experts, int m, unsigned slot);
+    void ring_wait(uint64_t job);         ///< until the stager has enqueued job `job` (and every one before it)
+    void ring_wait_half(unsigned half);   ///< until the last copy into that half is enqueued: its ready event is it
+    void ring_drain();                    ///< until every copy pushed is enqueued, before up_ or the pinned buffers
+    void ring_loop();
+    void up_sync(const char* what);       ///< ring_drain(), then the upload stream done
     void mind_memory();
     void follow(int written);
     void follow_loop();
@@ -1001,6 +1011,24 @@ protected:
     size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (stage_next's fallback)
     bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
     bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    bool ring_async_ = true;                      ///< stage_ring: the copies are the stager's (STRATA_POLY_STAGE_ASYNC=0: this
+                                                  ///< thread's, as upstream's ring)
+    int stager_threads_ = 4;                      ///< the stager's copying threads (STRATA_POLY_STAGERS)
+    struct RingJob {
+        const Layer* L = nullptr;
+        std::vector<int32_t> experts;
+        unsigned half = 0;
+        size_t at = 0;
+        uint64_t seq = 0;
+    };
+    std::thread ring_thread_;                     ///< the stager (ring_loop())
+    std::mutex ring_m_;
+    std::condition_variable ring_cv_, ring_done_cv_;
+    std::deque<RingJob> ring_jobs_;
+    uint64_t ring_pushed_ = 0, ring_issued_ = 0;  ///< jobs pushed; the last one whose copies are enqueued (ring_m_)
+    uint64_t ring_half_job_[2] = {};              ///< the last job pushed into each half
+    bool ring_quit_ = false;
+    std::exception_ptr ring_error_;
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
