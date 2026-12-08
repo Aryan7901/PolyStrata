@@ -732,9 +732,14 @@ protected:
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
     void fill_now();
-    void widen_stage(bool two_layers = false, size_t rows_bytes = 0);
+    /// base_wide: the width the read took without the STRATA_POLY_STAGE_NEXT / READ_ROWS / READ_MIN switches (0: none,
+    /// it went through eval(); SIZE_MAX: the width asked), past which the cache's experts are lent and put back
+    /// (STRATA_POLY_STAGE_RESTORE)
+    void widen_stage(bool two_layers = false, size_t rows_bytes = 0, size_t base_wide = SIZE_MAX);
     size_t read_part_floats() const;   ///< a call's rows of r_ in read() (the floats one of its halves holds)
     void narrow_stage();
+    void drop_cache_tail(size_t bytes);   ///< STRATA_POLY_STAGE_RESTORE: the cut, remembered for restore_cache()
+    void restore_cache();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram();
     size_t trim_card_kv(int64_t end);
@@ -1090,6 +1095,17 @@ protected:
         uint8_t* slot;
     };
     std::vector<Refill> refill_;   ///< empty slots of the cache the follower is to fill (grow_cache(later))
+    // STRATA_POLY_STAGE_RESTORE (default on): where a read's staging buffer is wider than the read would have taken
+    // without this branch's switches, the experts the extra VRAM came from go back to their slots when the read is
+    // done (restore_cache()), so the cache the answer finds is the one it found without them: same placement, same bits
+    bool stage_restore_ = true;
+    struct CacheSnap {
+        bool on = false;
+        std::vector<uint8_t*> slots;   ///< per (layer, expert), before drop_cache_tail()
+        std::vector<Refill> refill;
+        int cached = 0;
+        size_t exp_at = 0, mapped = 0, cut = 0;   ///< cut: the arena's mapped bytes after the drop
+    } lent_;
     /// the dense tensors' bytes in the mapped files, which leave the working set once they are on the card (load())
     std::vector<std::pair<const uint8_t*, size_t>> uploaded_;
     /// with Options::ram_experts_mib: the CPU's experts read through the mapping, whose pages stay in the working set
