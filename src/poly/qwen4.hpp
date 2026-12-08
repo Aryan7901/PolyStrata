@@ -129,8 +129,10 @@ private:
     int dense_rows(int64_t pos, int n) const;
     void ple(Block& B, int n);
     int32_t ple_token(int64_t row) const;
+    template <class Before> void ple_rows_at(int64_t p, int32_t cur, const Before& before, int32_t* rows) const;
     void ple_hash(int64_t pos, const int32_t* tokens, int n, int32_t* rows);
     void ple_issue(int64_t pos, const int32_t* tokens, int n);
+    void ple_read_ahead(int32_t token, int64_t pos);
     void ple_gather(int n);
 public:
     Qwen4();
@@ -217,9 +219,29 @@ private:
         uint32_t ticket = 0;
         std::vector<uint32_t> rows;
         std::vector<uint8_t> raw;
+        std::vector<const uint8_t*> src; ///< each token's ple_heads_ raw rows: in raw, or a read ahead's
+        uint32_t ahead_mask = 0;         ///< the reads ahead (ple_ahead_) it takes rows from
+        bool pending = false;            ///< issued and not yet waited for (ple_settle())
+        bool decode = false;             ///< a decode call's (eval / window), for the wait figures
     };
     PleRead ple_reads_[2];
     int ple_next_ = 0;                   ///< which of the two the next issue takes
+    // A verify window's tokens' rows read while the draft block guesses (ple_read_ahead()): token i of the window
+    // at pos() + i in ple_ahead_[i].
+    static constexpr int kPleAhead = 8, kPleAheadHeads = 64;
+    struct PleAhead {
+        int64_t pos = -1;
+        int32_t tok = 0;
+        uint32_t ticket = 0;
+        std::vector<uint32_t> rows;
+        std::vector<uint8_t> raw;
+    };
+    PleAhead ple_ahead_[kPleAhead];
+    bool ple_ahead_on_ = true;           ///< Q4_PLE_AHEAD=0: off
+    void ple_settle(PleRead& r);
+    uint64_t ple_dec_calls_ = 0, ple_waits_ = 0, ple_ahead_n_ = 0, ple_ahead_used_ = 0;
+    double ple_wait_us_ = 0;             ///< decode calls' time waiting for their rows (ple_settle())
+    double ple_prompt_wait_us_ = 0;      ///< and the prompt's calls
 
     // device scratch
     float *xh_ = nullptr, *li_ = nullptr, *lo_ = nullptr, *gate_ = nullptr, *inj_a_ = nullptr, *inj_f_ = nullptr;
