@@ -300,6 +300,7 @@ public:
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
         if (stage_lent_) narrow_stage();
+        if (stage_pair_) unpair_stage();
     }
 
     /// Whether the architecture reads pictures.
@@ -739,6 +740,8 @@ protected:
     void widen_stage(bool two_layers = false, size_t rows_bytes = 0, size_t base_wide = SIZE_MAX);
     size_t read_part_floats() const;   ///< a call's rows of r_ in read() (the floats one of its halves holds)
     void narrow_stage();
+    bool pair_stage();     ///< STRATA_POLY_STAGE_RING_SMALL=2: a second narrow buffer behind the first, from free VRAM
+    void unpair_stage();   ///< and gone again (the end of the call: eval(), end_read(), widen_stage())
     void drop_cache_tail(size_t bytes);   ///< STRATA_POLY_STAGE_RESTORE: the cut, remembered for restore_cache()
     void restore_cache();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
@@ -1027,8 +1030,12 @@ protected:
     size_t stage_rows_ = 0;                       ///< bytes of rows the lent staging map holds past the buffer
     float* stage_rows_at_ = nullptr;              ///< where (widen_stage(), read())
     bool ring_default_ = false;                   ///< Options::stage_ring below 0 turns the ring on (load_geometry())
-    bool ring_small_ = false;                     ///< stage_ring: a call alone that copies only the experts it routes
-                                                  ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1)
+    int ring_small_ = 0;                          ///< stage_ring: a call alone that copies only the experts it routes
+                                                  ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1:
+                                                  ///< halves of the buffer; 2: the buffer and a second one as large
+                                                  ///< beside it, pair_stage(), so its rounds are the ones it had)
+    bool stage_pair_ = false;                     ///< ring_small_ 2: the second buffer is mapped, for this call
+    size_t pair_stride_ = 0;                      ///< ring_small_ 2: the second buffer's offset in stage_
     int read_min_ = -1;                           ///< a read of several calls goes layer by layer from this many tokens
                                                   ///< (STRATA_POLY_READ_MIN; below 0: Options::stage_ahead, as before)
     struct RingJob {
