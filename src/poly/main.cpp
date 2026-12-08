@@ -1599,7 +1599,10 @@ void usage() {
                  "                         quantized and the values' in fp16); k8v4 / k4v4 (Inkling 2's: q8_0\n"
                  "                         keys, or 4-bit, and 4-bit values, each 4-bit side rotated by a\n"
                  "                         Walsh-Hadamard matrix first: about a quarter or a half less KV VRAM\n"
-                 "                         than q8_0)\n"
+                 "                         than q8_0); nvfp4 (Qwen4's native cache, which it was trained with:\n"
+                 "                         4-bit E2M1 values with an E4M3 scale a block of 16, unrotated, as vLLM\n"
+                 "                         writes it; 576 bytes a position a layer against q8_0's 1088; qwen4exp on\n"
+                 "                         CUDA)\n"
 #if defined(STRATA_GPU_METAL)
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
 #endif
@@ -1737,8 +1740,10 @@ int main(int argc, char** argv) {
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "k8v4") o.kv_format = KvFmt::kK8V4;
             else if (fmt == "k4v4") o.kv_format = KvFmt::kK4V4;
+            else if (fmt == "nvfp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, int8, int8k, k8v4 or k4v4)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, int8, int8k, k8v4, k4v4 or "
+                             "nvfp4)\n",
                              fmt.c_str());
                 std::exit(2);
             }

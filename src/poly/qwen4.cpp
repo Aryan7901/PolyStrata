@@ -3,6 +3,7 @@
 #include "qwen4.hpp"
 
 #include "kernels_qwen4.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -276,6 +277,8 @@ int Qwen4::widest() const {
     return std::max({d_inner_, n_head_ * head_dim_, hc_ * n_embd_, ple_heads_ * ple_dim_, idx_heads_ * idx_dim_});
 }
 
+size_t Qwen4::fp4_row() const { return kv_nvfp4_row_bytes(n_kv_, head_dim_); }
+
 // The attention layers' caches, the indexer's blocks and ring, and each recurrent layer's convolution and
 // delta-rule state (and the PLE layer's convolution history behind it) in state_.
 void Qwen4::alloc_caches() {
@@ -300,6 +303,13 @@ void Qwen4::alloc_caches() {
         mtp_window_ = std::max(mtp_window_ / kpool_ * kpool_, idx_top_k_);
         if ((int64_t) mtp_window_ + kRingSlack >= opt_.max_context) mtp_window_ = 0;
     }
+    if (fp4()) {   // the readers' shape: heads of 256, at most 8 query heads a key head (q4_sel_attend)
+        if (head_dim_ != 256 || n_head_ % n_kv_ != 0 || n_head_ / n_kv_ > 8 || kpool_ != 4)
+            throw std::runtime_error("--kv nvfp4 takes heads of 256 values, 8 query heads a key head at most and "
+                                     "blocks of 4 (this is not Qwen4-35B's geometry)");
+        if (dense_last_ >= opt_.max_context) throw std::runtime_error("--kv nvfp4 does not take Q4_DENSE=1");
+    }
+    const size_t row4 = fp4_row();
     host_next_ = 0;
     float* st = state_;
     for (int il = 0; il < (int) blocks_.size(); ++il) {
@@ -319,16 +329,21 @@ void Qwen4::alloc_caches() {
         B.kv_ring = il == n_layer_ && mtp_window_ > 0 ? mtp_window_ + kRingSlack : 0;
         const size_t R = (size_t) B.kv_ring;
         B.host = opt_.kv_host && il < n_layer_;
-        if (B.host && !q8()) throw std::runtime_error("--kv-host takes --kv q8_0");
+        if (B.host && !q8() && !fp4()) throw std::runtime_error("--kv-host takes --kv q8_0 or nvfp4");
         // a cache of a row a position, or the ring's rows
         const auto cache = [&](size_t bytes, int per) {
             return R ? seq_alloc(R / (size_t) per * bytes, "the draft block's ring") : kv_alloc(bytes, per);
         };
         if (B.host) {   // --kv-host: the rows in pinned host memory, the indexer's keys in VRAM below
-            B.k_codes = (int8_t*) host_kv_alloc(row);
-            B.k_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
-            B.v_codes = (int8_t*) host_kv_alloc(row);
-            B.v_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
+            if (fp4()) {
+                B.k_fp4 = (uint8_t*) host_kv_alloc(row4);
+                B.v_fp4 = (uint8_t*) host_kv_alloc(row4);
+            } else {
+                B.k_codes = (int8_t*) host_kv_alloc(row);
+                B.k_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
+                B.v_codes = (int8_t*) host_kv_alloc(row);
+                B.v_scales = (uint16_t*) host_kv_alloc(row / 32 * sizeof(uint16_t));
+            }
             if (!B.hc.slot_of) {   // the VRAM cache and mirror, once: they are the engine's, not a sequence's
                 if (dense_last_ >= opt_.max_context) throw std::runtime_error("--kv-host does not take Q4_DENSE=1");
                 const char* sv = std::getenv("Q4_HOST_SLOTS");
@@ -347,17 +362,27 @@ void Qwen4::alloc_caches() {
                 c.stamp = ints((size_t) c.slots, 0);
                 c.misses = ints((size_t) c.tails * (idx_top_k_ / kpool_), 0);
                 c.ctr = (uint32_t*) ints(4, 0);
-                c.kc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
-                c.vc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
-                c.ks = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
-                c.vs = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
                 const size_t m = (size_t) dense_last_ + 1;
-                B.m_kc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
-                B.m_vc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
-                B.m_ks = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
-                B.m_vs = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
+                if (fp4()) {   // NVFP4 rows: codes and scales together, in kc/vc
+                    c.kc = (int8_t*) dmalloc(cells * row4, "--kv-host block cache");
+                    c.vc = (int8_t*) dmalloc(cells * row4, "--kv-host block cache");
+                    B.m_kc = (int8_t*) dmalloc(m * row4, "--kv-host mirror");
+                    B.m_vc = (int8_t*) dmalloc(m * row4, "--kv-host mirror");
+                } else {
+                    c.kc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
+                    c.vc = (int8_t*) dmalloc(cells * row, "--kv-host block cache");
+                    c.ks = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
+                    c.vs = (uint16_t*) dmalloc(cells * (row / 32) * sizeof(uint16_t), "--kv-host block cache");
+                    B.m_kc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
+                    B.m_vc = (int8_t*) dmalloc(m * row, "--kv-host mirror");
+                    B.m_ks = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
+                    B.m_vs = (uint16_t*) dmalloc(m * (row / 32) * sizeof(uint16_t), "--kv-host mirror");
+                }
                 if (const char* zc = std::getenv("Q4_HOST_ZC")) host_zc_ = std::atoi(zc) == 1;
             }
+        } else if (fp4()) {
+            B.k_fp4 = (uint8_t*) cache(row4, 1);
+            B.v_fp4 = (uint8_t*) cache(row4, 1);
         } else if (q8()) {
             B.k_codes = (int8_t*) cache(row, 1);
             B.k_scales = (uint16_t*) cache(row / 32 * sizeof(uint16_t), 1);
@@ -373,9 +398,10 @@ void Qwen4::alloc_caches() {
     }
     if (opt_.kv_host && opt_.batch > 0) throw std::runtime_error("--kv-host takes one sequence (no --batch)");
     if (opt_.kv_host && host_next_ == host_kv_.size() && !host_kv_.empty() && again_ == SIZE_MAX)
-        std::fprintf(stderr, "strata-poly: qwen4exp: --kv-host: %d QSA layers' q8_0 K/V in pinned host RAM (%.2f GiB "
+        std::fprintf(stderr, "strata-poly: qwen4exp: --kv-host: %d QSA layers' %s K/V in pinned host RAM (%.2f GiB "
                      "at %d tokens, pinned as the conversation grows); the indexer's keys in VRAM; VRAM block cache %d blocks a layer%s\n",
-                     (int) host_kv_.size() / 4, host_kv_bytes() / 1073741824.0, opt_.max_context,
+                     (int) host_kv_.size() / (fp4() ? 2 : 4), fp4() ? "nvfp4" : "q8_0", host_kv_bytes() / 1073741824.0,
+                     opt_.max_context,
                      [&] { for (const Block& b : blocks_) if (b.hc.slots) return b.hc.slots; return 0; }(),
                      host_zc_ ? " (Q4_HOST_ZC=1: not used)" : "");
     if (mtp_window_ > 0)
@@ -758,7 +784,10 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
             c = (int) std::min<int64_t>(n - done, R - row);
             const float* kx = k_ + (size_t) done * w;
             const float* vx = v_ + (size_t) done * w;
-            if (q8()) {
+            if (fp4()) {
+                q4_store_fp4(kx, B.k_fp4, head_dim_, n_kv_, row, nullptr, c, 0, st_);
+                q4_store_fp4(vx, B.v_fp4, head_dim_, n_kv_, row, nullptr, c, 0, st_);
+            } else if (q8()) {
                 store_q8(kx, B.k_codes, B.k_scales, w, row, c, st_);
                 store_q8(vx, B.v_codes, B.v_scales, w, row, c, st_);
             } else {
@@ -769,7 +798,10 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
         ring_top_ = pos + n;
         return;
     }
-    if (q8() && at) {
+    if (fp4()) {
+        q4_store_fp4(k_, B.k_fp4, head_dim_, n_kv_, pos, at, n, 0, st_);
+        q4_store_fp4(v_, B.v_fp4, head_dim_, n_kv_, pos, at, n, 0, st_);
+    } else if (q8() && at) {
         store_q8_at(k_, B.k_codes, B.k_scales, w, at, n, 0, st_);
         store_q8_at(v_, B.v_codes, B.v_scales, w, at, n, 0, st_);
     } else if (q8()) {
@@ -784,8 +816,7 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
     }
     if (B.host) {   // the VRAM copies of these rows: the cached blocks that hold them go, the mirror takes them
         q4_hc_invalidate(B.hc, kpool_, pos, at, n, st_);
-        q4_hc_mirror(Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, B.m_kc, B.m_ks, B.m_vc, B.m_vs, w, pos,
-                     at, n, dense_last_ + 1, st_);
+        q4_hc_mirror(host_k(B), host_v(B), B.m_kc, B.m_ks, B.m_vc, B.m_vs, w, pos, at, n, dense_last_ + 1, st_, fp4());
     }
 }
 
@@ -810,6 +841,18 @@ int Qwen4::head_key(int il, int n) const {
 // Tokens [0, n) of the call, whose QSA attention is causal attention over every row up to their own.
 void Qwen4::dense_attend(Block& B, int64_t pos, int n, const long long* at) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
+    if (fp4()) {   // QSA's own kernels with every row: tiles on the tensor cores for a prompt batch, else a few tokens'
+        const uint8_t* k4 = B.host ? (const uint8_t*) B.m_kc : B.k_fp4;
+        const uint8_t* v4 = B.host ? (const uint8_t*) B.m_vc : B.v_fp4;
+        if (n >= kStageRows && !at && tmask_ &&
+            q4_sel_attend_tiles(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, nullptr, 0, idx_top_k_ / kpool_, kpool_, pos, n,
+                                tmask_, tmask_bytes_, tlist_, tcount_, att_, head_dim_, n_head_, n_kv_, scale, st_, k4,
+                                v4))
+            return;
+        q4_sel_attend(q_, nullptr, nullptr, Kvq8{}, Kvq8{}, nullptr, 0, 0, kpool_, pos, n, part_,
+                      n <= kSplitTokens ? kSplits : 1, att_, head_dim_, n_head_, n_kv_, scale, st_, at, k4, v4);
+        return;
+    }
     const bool q8c = q8();
     const Kvq8 kq = B.host ? Kvq8{B.m_kc, B.m_ks} : q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
     const Kvq8 vq = B.host ? Kvq8{B.m_vc, B.m_vs} : q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
@@ -861,11 +904,19 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
     const bool q8c = q8();
     Kvq8 kq = q8c ? Kvq8{B.k_codes, B.k_scales} : Kvq8{};
     Kvq8 vq = q8c ? Kvq8{B.v_codes, B.v_scales} : Kvq8{};
+    const uint8_t* k4 = B.k_fp4;
+    const uint8_t* v4 = B.v_fp4;
     // --kv-host: a few tokens' picks through the VRAM block cache (a prompt batch reads the host's rows directly)
     if (B.host && !host_zc_ && n <= B.hc.tails && n < kStageRows) {
-        q4_hc_resolve(B.hc, sel_, sel_stride_, n_top, kpool_, p0, a0, n, kq, vq, n_kv_ * head_dim_, st_);
-        kq = Kvq8{B.hc.kc, B.hc.ks};
-        vq = Kvq8{B.hc.vc, B.hc.vs};
+        q4_hc_resolve(B.hc, sel_, sel_stride_, n_top, kpool_, p0, a0, n, host_k(B), host_v(B), n_kv_ * head_dim_, st_,
+                      fp4());
+        if (fp4()) {
+            k4 = (const uint8_t*) B.hc.kc;
+            v4 = (const uint8_t*) B.hc.vc;
+        } else {
+            kq = Kvq8{B.hc.kc, B.hc.ks};
+            vq = Kvq8{B.hc.vc, B.hc.vs};
+        }
     }
     const float ascale = 1.f / std::sqrt((float) head_dim_);
     // a prompt batch: tiles of consecutive tokens over the union of their picks, on the tensor cores (Q4_TILES=0:
@@ -873,12 +924,12 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
     if (n >= kStageRows && !a0 && tmask_ &&
         q4_sel_attend_tiles(q_ + (size_t) first * hq, B.keys, B.vals, kq, vq, sel_, sel_stride_, n_top, kpool_, p0, n,
                             tmask_, tmask_bytes_, tlist_, tcount_, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_,
-                            ascale, st_))
+                            ascale, st_, k4, v4))
         return;
     const int splits = n <= kSplitTokens ? kSplits : 1;
     q4_sel_attend(q_ + (size_t) first * hq, B.keys, B.vals, kq, vq, sel_, sel_stride_, n_top, kpool_, p0, n, part_,
                   splits, att_ + (size_t) first * hq, head_dim_, n_head_, n_kv_, 1.f / std::sqrt((float) head_dim_), st_,
-                  a0);
+                  a0, k4, v4);
 }
 
 void Qwen4::attn(Block& B, int64_t pos, int n) {
@@ -1265,10 +1316,11 @@ void Qwen4::save_layer(int il, int64_t pos, uint8_t* dst) {
            "save state");
 }
 
-// A row: each attention layer's key and value (q8_0 or fp16), and room for a block's indexer key, which the row
+// A row: each attention layer's key and value (nvfp4, q8_0 or fp16), and room for a block's indexer key, which the row
 // that ends the block has.
 size_t Qwen4::card_row_bytes() const {
-    const size_t kv = q8() ? 2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * head_dim_ / 32 * sizeof(uint16_t))
+    const size_t kv = fp4() ? 2 * fp4_row()
+                    : q8() ? 2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * head_dim_ / 32 * sizeof(uint16_t))
                            : 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     return (size_t) n_attn_ * (kv + (size_t) idx_dim_ * sizeof(uint16_t));
 }
@@ -1305,7 +1357,8 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     for (const Block& B : blocks_) {
         if (!B.pool || n == 0) continue;
         std::vector<Side> sides;
-        if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
+        if (fp4()) sides = {{B.k_fp4, fp4_row()}, {B.v_fp4, fp4_row()}};
+        else if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
                            {(uint8_t*) B.v_scales, srow}};
         else sides = {{(uint8_t*) B.keys, 2 * crow}, {(uint8_t*) B.vals, 2 * crow}};
         // the draft block's ring holds the last kv_ring positions written: the rows before them are saved as zeros
@@ -1343,7 +1396,8 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     for (const Block& B : blocks_) {
         if (!B.pool || n == 0) continue;
         std::vector<Side> sides;
-        if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
+        if (fp4()) sides = {{B.k_fp4, fp4_row()}, {B.v_fp4, fp4_row()}};
+        else if (q8()) sides = {{(uint8_t*) B.k_codes, crow}, {(uint8_t*) B.k_scales, srow}, {(uint8_t*) B.v_codes, crow},
                            {(uint8_t*) B.v_scales, srow}};
         else sides = {{(uint8_t*) B.keys, 2 * crow}, {(uint8_t*) B.vals, 2 * crow}};
         // the draft block's ring takes the last kv_ring of the rows
@@ -1366,8 +1420,8 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         if (R) ring_top_ = first + n;
         if (B.host && n > 0) {
             q4_hc_invalidate(B.hc, kpool_, first, nullptr, (int) n, st_);
-            q4_hc_mirror(Kvq8{B.k_codes, B.k_scales}, Kvq8{B.v_codes, B.v_scales}, B.m_kc, B.m_ks, B.m_vc, B.m_vs,
-                         n_kv_ * head_dim_, first, nullptr, (int) n, dense_last_ + 1, st_);
+            q4_hc_mirror(host_k(B), host_v(B), B.m_kc, B.m_ks, B.m_vc, B.m_vs, n_kv_ * head_dim_, first, nullptr, (int) n,
+                         dense_last_ + 1, st_, fp4());
         }
     }
 }

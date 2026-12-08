@@ -96,13 +96,16 @@ private:
         uint16_t* k_scales = nullptr;
         int8_t* v_codes = nullptr;
         uint16_t* v_scales = nullptr;
+        uint8_t* k_fp4 = nullptr;   ///< NVFP4 caches (--kv nvfp4, qwen4_kv_nvfp4.hpp)
+        uint8_t* v_fp4 = nullptr;
         // QSA's indexer
         Dev iq, ik, iq_norm, ik_norm;
         uint16_t* pool = nullptr;   ///< a block's key a kpool rows, fp16
         uint16_t* ring = nullptr;   ///< the latest ring_ rows' raw keys, fp16
-        bool host = false;          ///< --kv-host: k_codes .. v_scales are pinned host memory the card maps
+        bool host = false;          ///< --kv-host: k_codes .. v_fp4 are pinned host memory the card maps
         Q4HostCache hc;             ///< --kv-host: the VRAM cache of the blocks a few tokens pick
         int8_t *m_kc = nullptr, *m_vc = nullptr;   ///< --kv-host: VRAM mirror of the rows up to QSA's dense limit
+                                                   ///< (NVFP4: these hold its rows, m_ks/m_vs unused)
         uint16_t *m_ks = nullptr, *m_vs = nullptr;
         int kv_ring = 0;            ///< the draft block's: its caches hold the rows of the last kv_ring positions,
                                     ///< position p in row p % kv_ring, and pool block b's key in b % (kv_ring / kpool)
@@ -134,6 +137,11 @@ public:
     ~Qwen4() override;
 private:
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
+    bool fp4() const { return opt_.kv_format == KvFmt::kNvfp4; }
+    size_t fp4_row() const;   ///< an NVFP4 cache row's bytes
+    /// --kv-host: a layer's host caches as the block cache's kernels take them (NVFP4: its rows as the codes)
+    Kvq8 host_k(const Block& B) const { return fp4() ? Kvq8{(const int8_t*) B.k_fp4, nullptr} : Kvq8{B.k_codes, B.k_scales}; }
+    Kvq8 host_v(const Block& B) const { return fp4() ? Kvq8{(const int8_t*) B.v_fp4, nullptr} : Kvq8{B.v_codes, B.v_scales}; }
 
     // --kv-host: a cache's rows in pinned host memory at one address range the card maps.  The range is reserved for
     // the whole context and pinned a piece at a time as the conversation grows (cover_host()).

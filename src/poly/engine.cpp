@@ -1673,6 +1673,13 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe and inkling2 "
                                  "models; "
                                  "this is a '" + name + "' model");
+    if (o.kv_format == KvFmt::kNvfp4) {
+        if (name != "qwen4exp")
+            throw std::runtime_error("--kv nvfp4 is Qwen4's (qwen4exp); this is a '" + name + "' model");
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--kv nvfp4 needs an NVIDIA card (CUDA)");
+#endif
+    }
     if ((o.kv_format == KvFmt::kK8V4 || o.kv_format == KvFmt::kK4V4) && name != "inkling2")
         throw std::runtime_error("--kv k8v4 and --kv k4v4 are supported for inkling2 models; this is a '" + name +
                                  "' model");
