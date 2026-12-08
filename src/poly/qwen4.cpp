@@ -11,6 +11,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -546,6 +547,18 @@ int32_t Qwen4::ple_token(int64_t row) const { return toks_[(size_t) row]; }
 
 Qwen4::Qwen4() = default;
 Qwen4::~Qwen4() {
+    if (ple_io_) {   // the reads' report; then the reader stops (its last reads land) before their buffers go
+        const strata::ngram::ReaderStats s = ple_io_->snapshot();
+        std::fprintf(stderr,
+                     "strata-poly: qwen4exp: n-gram rows: %llu asked, %llu from the row cache, %llu SSD reads (p50 %.0f, "
+                     "p99 %.0f us), %llu keep-alive reads; decode calls %llu waited %.2f ms in all (%llu over 50 us); "
+                     "read ahead %llu tokens, %llu taken; prompt calls waited %.1f ms\n",
+                     (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
+                     s.percentile(0.5), s.percentile(0.99), (unsigned long long) s.keepalive_reads,
+                     (unsigned long long) ple_dec_calls_, ple_wait_us_ / 1000.0, (unsigned long long) ple_waits_,
+                     (unsigned long long) ple_ahead_n_, (unsigned long long) ple_ahead_used_, ple_prompt_wait_us_ / 1000.0);
+        ple_io_->close();
+    }
     if (head_host_) cudaFreeHost(head_host_);
     for (HostKv& h : host_kv_) {
         if (h.pinned) cudaHostUnregister(h.base);
@@ -592,58 +605,149 @@ void Qwen4::after_load() {
     for (PleRead& r : ple_reads_) {
         r.rows.resize((size_t) rows_ * ple_heads_);
         r.raw.resize((size_t) rows_ * ple_heads_ * ple_row_);
+        r.src.resize((size_t) rows_);
     }
+    if (const char* v = std::getenv("Q4_PLE_AHEAD")) ple_ahead_on_ = std::atoi(v) != 0;
     std::fprintf(stderr, "strata-poly: qwen4exp: n-gram rows read with O_DIRECT into a cache of %llu rows (%.0f MiB)\n",
                  (unsigned long long) cache_rows, (double) cache_rows * (double) ple_row_ / 1048576.0);
 }
 
-// The table rows of n tokens from `pos` (ple_heads_ a token): the hash of llm_graph_input_qwen4exp_ple::set_input
-// over each token and the ngram_ - 1 before it, an EOS in the window (or no token there) cutting it.  The tokens go
-// into toks_ first: a later call's hash reads them.
+// The ple_heads_ table rows of the token `cur` at p: the hash of llm_graph_input_qwen4exp_ple::set_input over it and
+// the ngram_ - 1 tokens before it, an EOS among them (or no token there) cutting it.  before(q): the token at q < p.
+template <class Before>
+void Qwen4::ple_rows_at(int64_t p, int32_t cur, const Before& before, int32_t* rows) const {
+    int64_t ctx[8];
+    ctx[0] = cur;
+    bool cut = false;
+    for (int s = 1; s < ngram_; ++s) {
+        const int64_t at = p - s;
+        const int32_t prev = cut || at < 0 ? -1 : before(at);
+        cut = cut || prev < 0 || prev == ple_eos_;
+        ctx[s] = cut ? ple_eos_ : prev;
+    }
+    for (int g = 2; g <= ngram_; ++g) {
+        uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+        for (int j = 1; j < g; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+        const int base = (g - 2) * per_gram_;
+        for (int k = 0; k < per_gram_; ++k) {
+            const int h = base + k;
+            rows[h] = (int32_t) (mixed % ple_voc_[(size_t) h] + ple_off_[(size_t) h]);
+        }
+    }
+}
+
+// The table rows of n tokens from `pos` (ple_heads_ a token).  The tokens go into toks_ first: a later call's hash
+// reads them.
 void Qwen4::ple_hash(int64_t pos, const int32_t* tokens, int n, int32_t* rows) {
     for (int t = 0; t < n; ++t) toks_[(size_t) (pos + t)] = image_at(pos + t) ? ple_img_ : tokens[t];
-    const int n_prev = ngram_ - 1;
-    for (int t = 0; t < n; ++t) {
-        const int64_t p = pos + t;
-        int64_t ctx[8];
-        ctx[0] = toks_[(size_t) p];
-        bool cut = false;
-        for (int s = 1; s <= n_prev; ++s) {
-            const int64_t at = p - s;
-            const int32_t prev = cut || at < 0 ? -1 : toks_[(size_t) at];
-            cut = cut || prev < 0 || prev == ple_eos_;
-            ctx[s] = cut ? ple_eos_ : prev;
+    const auto before = [&](int64_t at) { return toks_[(size_t) at]; };
+    for (int t = 0; t < n; ++t)
+        ple_rows_at(pos + t, toks_[(size_t) (pos + t)], before, rows + (size_t) t * ple_heads_);
+}
+
+// The reads a buffer is waiting for, its own and the reads ahead it takes rows from: done once this returns.
+void Qwen4::ple_settle(PleRead& r) {
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = true;
+    if (r.ticket) {
+        const strata::ngram::PleReader::Ticket t{r.ticket};
+        r.ticket = 0;
+        ok = ple_io_->collect(t, err);
+    }
+    for (int a = 0; ok && r.ahead_mask >> a; ++a)
+        if ((r.ahead_mask >> a & 1u) && ple_ahead_[a].ticket) {
+            const strata::ngram::PleReader::Ticket t{ple_ahead_[a].ticket};
+            ple_ahead_[a].ticket = 0;
+            ok = ple_io_->collect(t, err);
         }
-        for (int g = 2; g <= ngram_; ++g) {
-            uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
-            for (int j = 1; j < g; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
-            const int base = (g - 2) * per_gram_;
-            for (int k = 0; k < per_gram_; ++k) {
-                const int h = base + k;
-                rows[(size_t) t * ple_heads_ + h] = (int32_t) (mixed % ple_voc_[(size_t) h] + ple_off_[(size_t) h]);
-            }
-        }
+    r.pending = false;
+    if (!ok) throw std::runtime_error("the n-gram table: " + err);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (r.decode) {
+        ple_wait_us_ += us;
+        ple_waits_ += us > 50.0;
+        ++ple_dec_calls_;
+    } else {
+        ple_prompt_wait_us_ += us;
     }
 }
 
 // The rows of n tokens from `pos` asked of the reader now, to be gathered when their layer runs (ple_gather()).
-// A buffer still being read into is waited for first: its reads write into it.
+// A buffer still being read into is waited for first: its reads write into it.  A token whose rows were read ahead
+// (ple_read_ahead(), the same rows: the same bytes, whichever read brought them) takes them from there.
 void Qwen4::ple_issue(int64_t pos, const int32_t* tokens, int n) {
     if (!ple_io_ || n > rows_) return;
     PleRead& r = ple_reads_[ple_next_];
     ple_next_ ^= 1;
-    if (r.ticket) {
-        std::string err;
-        ple_io_->collect(strata::ngram::PleReader::Ticket{r.ticket}, err);
-    }
-    ple_hash(pos, tokens, n, (int32_t*) r.rows.data());
+    if (r.pending) ple_settle(r);
+    uint32_t* rows = r.rows.data();
+    ple_hash(pos, tokens, n, (int32_t*) rows);
     r.pos = pos;
     r.n = n;
-    r.ticket = ple_io_->issue(r.rows.data(), (size_t) n * ple_heads_, r.raw.data()).id;
+    r.decode = read_at_ < 0 && n <= opt_.window;
+    r.ahead_mask = 0;
+    const size_t H = (size_t) ple_heads_;
+    size_t k = 0;   // the tokens still to read, their rows moved to the front of `rows`
+    for (int t = 0; t < n; ++t) {
+        const uint32_t* want = rows + (size_t) t * H;
+        int found = -1;
+        for (int a = 0; a < kPleAhead && found < 0; ++a)
+            if (ple_ahead_[a].pos == pos + t && std::memcmp(ple_ahead_[a].rows.data(), want, H * sizeof(uint32_t)) == 0)
+                found = a;
+        if (found >= 0) {
+            r.src[(size_t) t] = ple_ahead_[found].raw.data();
+            r.ahead_mask |= 1u << found;
+            ++ple_ahead_used_;
+            continue;
+        }
+        if (k != (size_t) t) std::memmove(rows + k * H, want, H * sizeof(uint32_t));
+        r.src[(size_t) t] = r.raw.data() + k * H * ple_row_;
+        ++k;
+    }
+    r.ticket = k ? ple_io_->issue(rows, k * H, r.raw.data()).id : 0;
+    r.pending = true;
 }
 
 void Qwen4::call_start(int n) {
     if (ple_layer_ >= 0 && tok_ && runs(ple_layer_)) ple_issue(pos_, tok_, n);
+}
+
+// The rows of a verify window's token, asked for while the draft block guesses the tokens after it (draft_step()):
+// by the time the window runs they are in, and its own read (ple_issue()) takes them.  The window's tokens come in
+// order from its first, at pos(); the hash reads the ones before from the window, then from toks_.  Only which read
+// brings a row changes; the rows are the window's own.  Q4_PLE_AHEAD=0 turns it off.
+void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
+    if (!ple_io_ || !ple_ahead_on_ || ple_layer_ < 0 || !runs(ple_layer_) || ple_heads_ > kPleAheadHeads) return;
+    const int64_t i = pos - pos_;
+    if (i < 0 || i >= kPleAhead) return;
+    if (i == 0) {   // a new window: what the last one read ahead has been taken or is not wanted
+        for (const PleRead& r : ple_reads_)
+            if (r.pending && r.ahead_mask) return;   // still to be gathered (not in decode): leave them be
+        std::string err;
+        for (PleAhead& a : ple_ahead_) {
+            if (a.ticket) {
+                const strata::ngram::PleReader::Ticket t{a.ticket};
+                a.ticket = 0;
+                if (!ple_io_->collect(t, err)) return;   // the window's own read reports the error
+            }
+            a.pos = -1;
+        }
+    } else if (ple_ahead_[i - 1].pos != pos - 1) {
+        return;
+    }
+    PleAhead& a = ple_ahead_[i];
+    if (a.ticket) return;   // (cannot be: a window's tokens come once each)
+    a.tok = image_at(pos) ? ple_img_ : token;
+    const auto before = [&](int64_t at) { return at >= pos_ ? ple_ahead_[at - pos_].tok : toks_[(size_t) at]; };
+    if (a.rows.empty()) {
+        a.rows.resize((size_t) ple_heads_);
+        a.raw.resize((size_t) ple_heads_ * ple_row_);
+    }
+    ple_rows_at(pos, a.tok, before, (int32_t*) a.rows.data());
+    a.pos = pos;
+    a.ticket = ple_io_->issue(a.rows.data(), (size_t) ple_heads_, a.raw.data()).id;
+    ++ple_ahead_n_;
 }
 
 // The call's rows as floats into h_emb_ (pinned), once the card has read the last call's out of it.  A read that
@@ -659,16 +763,13 @@ void Qwen4::ple_gather(int n) {
             ple_issue(pos_, tok_, n);
             r = &ple_reads_[ple_next_ ^ 1];
         }
-        const size_t skip = (size_t) (pos_ - r->pos) * ple_heads_;
-        if (r->ticket) {
-            std::string err;
-            const strata::ngram::PleReader::Ticket t{r->ticket};
-            r->ticket = 0;
-            if (!ple_io_->collect(t, err)) throw std::runtime_error("the n-gram table: " + err);
-        }
+        const size_t skip = (size_t) (pos_ - r->pos);
+        if (r->pending) ple_settle(*r);
         ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
-        for (size_t i = 0; i < (size_t) n * ple_heads_; ++i)
-            to_float(r->raw.data() + (skip + i) * ple_row_, h_emb_ + i * ple_dim_, ple_dim_);
+        for (int t = 0; t < n; ++t)
+            for (int h = 0; h < ple_heads_; ++h)
+                to_float(r->src[skip + (size_t) t] + (size_t) h * ple_row_,
+                         h_emb_ + (size_t) t * row_f + (size_t) h * ple_dim_, ple_dim_);
         // during a read of several calls the next call's rows are asked for now, while this call runs
         if (read_at_ >= 0 && pos_ + n == r->pos + r->n)
             for (const Call& c : calls_)
@@ -1193,6 +1294,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     float* own = hn_ + hcw;
     draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
     attn(B, pos_ + i, 1);
+    ple_read_ahead(token, pos_ + i);   // the window's token i: its rows read while the guesses after it are drafted
     q4_hc_post(ao_, inj_a_, r_, n_embd_, hc_, 1, st_);
     hc_mix(B.hc_ffn, r_, xn_, inj_f_, 1);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
