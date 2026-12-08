@@ -502,6 +502,13 @@ struct Session {
         }
         const auto pick = [&](const float* logits) {
             picked_from = logits;
+            // STRATA_LOGITS_DUMP=FILE: every pick's logits (n_vocab floats) appended to FILE, for bit-for-bit checks
+            static const char* const dump = std::getenv("STRATA_LOGITS_DUMP");
+            if (dump && *dump)
+                if (FILE* f = std::fopen(dump, "ab")) {
+                    std::fwrite(logits, sizeof(float), (size_t) engine.n_vocab(), f);
+                    std::fclose(f);
+                }
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
