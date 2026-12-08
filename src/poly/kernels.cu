@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1086,6 +1087,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
     }
+    // A NaN or -inf score (non-finite router logits) never beats `best`'s -inf start, so a token whose scores were
+    // all such left `at` at n_expert: an expert id past the layer's.  Such an expert is picked last, with weight 0,
+    // as -FLT_MAX (upstream d72af6801).  Finite scores are never touched: their picks and sums are as before.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && !(pick[k] > -INFINITY)) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < n_used; ++j) {
@@ -1100,11 +1112,13 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
+        if (at >= n_expert) at = j < n_expert ? j : 0;   // not after the guard; never an id past the layer's
         float pw = 0.0f;
 #pragma unroll
         for (int k = 0; k < PER; ++k)
             if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
         pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        if (!isfinite(pw)) pw = 0.0f;   // a +inf logit makes the softmax NaN: no weight from it
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
