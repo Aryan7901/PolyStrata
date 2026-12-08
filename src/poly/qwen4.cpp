@@ -1168,7 +1168,9 @@ float* Qwen4::draft_input(const int32_t* tokens, int64_t row, const float* h, in
     ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
     Block& B = blocks_[(size_t) n_layer_];
     rms_norm(cur_, fp(B.enorm), ao_, n_embd_, n, rms_eps_, st_);
-    q4_hc_norm(h, fp(B.hnorm), xh_, n_embd_, hc_, n, rms_eps_, st_);
+    // one RMS over the token's whole hc * n_embd residual, then split into streams, as the reference MTP does (vLLM,
+    // SGLang; llama.cpp #33778): not one per stream
+    rms_norm(h, fp(B.hnorm), xh_, hc_ * n_embd_, n, rms_eps_, st_);
     float* cat = proj_;   // the recurrent layers' scratch: n * hc rows of 2 * n_embd
     q4_mtp_cat(ao_, xh_, cat, n_embd_, hc_, n, st_);
     // lin()'s quantized input has room for rows_ * widest() values: half a call's tokens at a time
