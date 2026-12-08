@@ -2250,7 +2250,7 @@ size_t Engine::read_part_floats() const {
 
 // rows_bytes (STRATA_POLY_READ_ROWS): room for that many bytes of a read's rows behind the buffer, lent with it; where
 // it does not fit, the read keeps its rows in pinned memory as before (stage_rows_ says what is there).
-void Engine::widen_stage(bool two_layers, size_t rows_bytes, size_t base_wide) {
+void Engine::widen_stage(bool two_layers, size_t rows_bytes) {
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
     if (stage_lent_ || wide <= stage_narrow_) return;
@@ -2258,35 +2258,17 @@ void Engine::widen_stage(bool two_layers, size_t rows_bytes, size_t base_wide) {
     up_sync("the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     const auto map_bytes = [&](size_t w, size_t rows) { return rows ? up_to(w + 256 + kTail, 256) + rows : w + 256 + kTail; };
-    const size_t gran = pool_on_ ? pg_ : grain_;
-    const size_t want = up_to(map_bytes(wide, rows_bytes), gran) - stage_map_.mapped;
-    const auto free_now = [&] {
-        size_t free_b = 0, total_b = 0;
-        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-        return pool_on_ ? vpool_bytes() : free_b;   // what the card has is the pool's
-    };
-    size_t free_b = free_now();
+    const size_t want = up_to(map_bytes(wide, rows_bytes), pool_on_ ? pg_ : grain_) - stage_map_.mapped;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     stage_cut_ = 0;
-    lent_.on = false;
-    // STRATA_POLY_STAGE_RESTORE: the cut the read took without this branch's switches (want0) as it was; the rest from
-    // experts that go back to their slots when the read is done (drop_cache_tail(), restore_cache())
-    const bool restore = stage_restore_ && exp_ && vmm_ && !freeze_experts_ && base_wide != SIZE_MAX;
-    const size_t want0 =
-        !restore ? want
-                 : base_wide <= stage_narrow_ ? 0
-                                              : std::min(want, up_to(map_bytes(std::min(base_wide, wide), 0), gran) -
-                                                                   stage_map_.mapped);
-    if (exp_ && want0 > 0 && free_b < want0 + quarter) {
+    if (exp_ && free_b < want + quarter) {
         const size_t had = arena_.mapped;
-        shrink_cache(want0 + quarter - free_b);
+        shrink_cache(want + quarter - free_b);
         held_is_budget();
         stage_cut_ = had - arena_.mapped;
-        if (want0 < want) free_b = free_now();
-    }
-    if (exp_ && want0 < want && free_b < want + quarter) {
-        drop_cache_tail(want + quarter - free_b);
-        held_is_budget();
     }
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     // what is tried, in turn: the width asked with the rows, one layer with the rows (STRATA_POLY_STAGE_NEXT's two
@@ -2336,7 +2318,6 @@ void Engine::narrow_stage() {
     ring_il_ = -1;
     drop_ring_next();
     stage_lent_ = false;
-    if (lent_.on) restore_cache();
     if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
     stage_cut_ = 0;
 }
@@ -2376,114 +2357,6 @@ void Engine::unpair_stage() {
     staged_il_ = -1;
     ring_il_ = -1;
     ring_for_ = 0;
-}
-
-// STRATA_POLY_STAGE_RESTORE: the expert cache gives up `bytes` or a little more from its end for a read, as
-// shrink_cache() does, but only lends them: the experts whose slots lie there leave the cache (none takes another's
-// slot), with the follower's refills there, and restore_cache() puts them all back as they were.
-void Engine::drop_cache_tail(size_t bytes) {
-    size_t cut = arena_.mapped;
-    for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
-    settle_swaps();
-    up_sync("the expert cache");
-    ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
-    const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;
-    lent_.slots.assign(layers_.size() * ne, nullptr);
-    lent_.refill = refill_;
-    lent_.cached = cached_;
-    lent_.exp_at = exp_at_;
-    lent_.mapped = arena_.mapped;
-    for (int il = 0; il < (int) layers_.size(); ++il) {
-        Layer& L = layers_[(size_t) il];
-        if (L.trade < 0) continue;
-        for (size_t e = 0; e < ne; ++e) {
-            uint8_t*& s = L.slot[e];
-            lent_.slots[(size_t) il * ne + e] = s;
-            if (s && (size_t) (s - exp_) + L.slot_bytes > end) {
-                s = nullptr;
-                --cached_;
-            }
-        }
-    }
-    std::vector<Refill> kept;
-    for (const Refill& r : refill_) {
-        if ((size_t) (r.slot - exp_) + layers_[(size_t) r.il].slot_bytes > end) coming_[(size_t) r.il * ne + r.e] = 0;
-        else kept.push_back(r);
-    }
-    refill_ = std::move(kept);
-    vmm_unmap(arena_, cut);
-    if (cut > kTail) zero_vram(exp_ + end, kTail);
-    exp_at_ = std::min(exp_at_, end);
-    staged_il_ = -1;
-    ring_il_ = -1;
-    drop_ring_next();
-    lent_.cut = arena_.mapped;
-    lent_.on = true;
-}
-
-// drop_cache_tail()'s experts back in their slots, from the files, and its refills back to the follower: the cache is
-// what the read would have left without the wider buffer.  Where anything else changed the cache meanwhile, the
-// lent VRAM comes back as shrink_cache()'s does (grow_cache(), the most used experts it lacks).
-void Engine::restore_cache() {
-    lent_.on = false;
-    const size_t ne = (size_t) n_expert_, end = lent_.cut > kTail ? lent_.cut - kTail : 0;
-    bool same = arena_.mapped == lent_.cut && exp_at_ == std::min(lent_.exp_at, end);
-    for (int il = 0; same && il < (int) layers_.size(); ++il) {
-        const Layer& L = layers_[(size_t) il];
-        if (L.trade < 0) continue;
-        for (size_t e = 0; same && e < ne; ++e) {
-            const uint8_t* now = L.slot[e];
-            const uint8_t* was = lent_.slots[(size_t) il * ne + e];
-            const bool dropped = was && (size_t) (was - exp_) + L.slot_bytes > end;
-            same = dropped ? now == nullptr : now == was;
-        }
-    }
-    if (same) {
-        size_t r = 0;   // refill_ is lent_.refill without the dropped ones, in order
-        for (const Refill& x : lent_.refill) {
-            if ((size_t) (x.slot - exp_) + layers_[(size_t) x.il].slot_bytes > end) continue;
-            same = same && r < refill_.size() && refill_[r].il == x.il && refill_[r].e == x.e && refill_[r].slot == x.slot;
-            ++r;
-        }
-        same = same && r == refill_.size();
-    }
-    if (same) {
-        try {
-            vmm_map(arena_, lent_.mapped, kArenaPiece, "the expert cache");
-        } catch (const std::runtime_error&) {
-        }
-        if (arena_.mapped != lent_.mapped) {
-            if (arena_.mapped > lent_.cut) vmm_unmap(arena_, lent_.cut);   // (the part of the map that came)
-            same = false;
-        }
-    }
-    if (!same) {
-        stage_cut_ += lent_.mapped - lent_.cut;
-        return;
-    }
-    zero_vram(exp_ + end, lent_.mapped - end);
-    for (int il = 0; il < (int) layers_.size(); ++il) {
-        Layer& L = layers_[(size_t) il];
-        if (L.trade < 0) continue;
-        for (size_t e = 0; e < ne; ++e) {
-            uint8_t* was = lent_.slots[(size_t) il * ne + e];
-            if (!was || L.slot[e]) continue;
-            h2d(was, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            h2d(was + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
-            h2d(was + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-            L.slot[e] = was;
-        }
-    }
-    for (const Refill& x : lent_.refill) coming_[(size_t) x.il * ne + x.e] = 1;
-    refill_ = lent_.refill;
-    cached_ = lent_.cached;
-    exp_at_ = lent_.exp_at;
-    staged_il_ = -1;
-    ring_il_ = -1;
-    drop_ring_next();
-    held_is_budget();
-    // the zeroing and the uploads are done before the follower uploads a refill slot of the region on its own stream
-    ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
 }
 
 // The cache's VRAM and the attention caches' as they are now become the budget cover() keeps them to.
@@ -3051,8 +2924,6 @@ void Engine::load(const Options& o) {
     if (const char* v = std::getenv("STRATA_POLY_READ_ROWS"); v && *v) read_rows_card_ = std::clamp(std::atoi(v), 2, 16);
     // STRATA_POLY_READ_MIN=N: a read of N tokens or more in several calls goes layer by layer (default --stage-ahead)
     if (const char* v = std::getenv("STRATA_POLY_READ_MIN"); v && *v) read_min_ = std::max(std::atoi(v), 1);
-    // STRATA_POLY_STAGE_RESTORE=0: a read's wider buffer is the expert cache's to give up, as before (restore_cache())
-    if (const char* v = std::getenv("STRATA_POLY_STAGE_RESTORE"); v && *v) stage_restore_ = v[0] != '0';
     // STRATA_POLY_STAGE_RING_SMALL=1: the ring for a call alone that copies only the experts it routes to, too
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = std::clamp(std::atoi(v), 0, 2);
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
@@ -6290,10 +6161,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool keep_rows = n_calls > 2 && n_calls <= read_rows_card_ && !next_ && !split_;
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
     // would wait behind the next layer's experts on the card's one upload copy engine
-    // (STRATA_POLY_STAGE_RESTORE: without the switches the read widened to one layer, or not at all under stage_ahead)
     widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && (n_calls <= 2 || keep_rows),
-                keep_rows ? (size_t) (n_calls - 2) * part_bytes : 0,
-                n < opt_.stage_ahead ? 0 : stage_wide1_ ? stage_wide1_ : stage_wide_);
+                keep_rows ? (size_t) (n_calls - 2) * part_bytes : 0);
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
