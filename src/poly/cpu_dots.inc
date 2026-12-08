@@ -375,5 +375,169 @@ KT float q6k_dot1(const block_q6_K* w, const block_q8_K* y, int nb) {
     return hsum8(acc);
 }
 
+// ---- one weight row against several activation rows ----------------------------------------------------------
+// An expert's row against the activations of the R tokens of a call that chose that expert (a window's tokens): the
+// row's codes and scales are unpacked once for all R, and each token's integer sums, its float operations and their
+// order are those of the one-row product above (iq4xs_dot2 / k_dot2 / k_dot1 for one of its rows, q6k_dot1), so
+// each result is that product's bits.  The unpacking is most of a one-row product's work, and a window's tokens that
+// share an expert took it once each.  R is 1 to 4: more rows' accumulators do not fit the registers.
+
+template <int R>
+KT void iq4xs_rows(const block_iq4_xs* w, const ReadyK4* const* r, int nb, float* s) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kIq4Plus128));
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i idx[4] = {_mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1), _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+                            _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5), _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7)};
+    __m256 a[R];
+    for (int k = 0; k < R; ++k) a[k] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const block_iq4_xs& x = w[ib];
+        const __m256i sc = iq4xs_scales(x);
+        __m256i acc[R];
+        for (int k = 0; k < R; ++k) acc[k] = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i q = _mm256_loadu_si256((const __m256i*) (x.qs + 32 * p));
+            const __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(q, m4));
+            const __m256i hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(q, 4), m4));
+            const __m256i scp = _mm256_permutevar8x32_epi32(sc, idx[p]);
+            for (int k = 0; k < R; ++k) {
+                const ReadyK4& Q = r[k][ib];
+                const __m256i al = _mm256_load_si256((const __m256i*) Q.lo[p]);
+                const __m256i ah = _mm256_load_si256((const __m256i*) Q.hi[p]);
+                const __m256i c = _mm256_load_si256((const __m256i*) Q.corr[p]);
+                const __m256i d = _mm256_sub_epi32(DPBUSD(DPBUSD(_mm256_setzero_si256(), lo, al), hi, ah), c);
+                acc[k] = _mm256_add_epi32(acc[k], _mm256_mullo_epi32(d, scp));
+            }
+        }
+        for (int k = 0; k < R; ++k)
+            a[k] = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(x.d) * r[k][ib].d), _mm256_cvtepi32_ps(acc[k]), a[k]);
+    }
+    for (int k = 0; k < R; ++k) s[k] = hsum8(a[k]);
+}
+
+// k_step for R activations: values 64J .. 64J + 63 of the super-block, unpacked once
+template <int J, bool kQ5, int R>
+KT inline void k_rows_step(__m256i* acc, const uint8_t* qs, __m256i qh, const block_q8_K* const* y, int i, __m256i sc) {
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i q = _mm256_loadu_si256((const __m256i*) (qs + 32 * J));
+    __m256i lo = _mm256_and_si256(q, m4);
+    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+    if constexpr (kQ5) {
+        lo = _mm256_or_si256(lo, k_bit4<2 * J>(qh));
+        hi = _mm256_or_si256(hi, k_bit4<2 * J + 1>(qh));
+    }
+    const __m256i scl = _mm256_permutevar8x32_epi32(sc, _mm256_set1_epi32(2 * J));
+    const __m256i sch = _mm256_permutevar8x32_epi32(sc, _mm256_set1_epi32(2 * J + 1));
+    const __m256i z = _mm256_setzero_si256();
+    for (int k = 0; k < R; ++k) {
+        const int8_t* q8 = y[k][i].qs;
+        const __m256i y0 = _mm256_loadu_si256((const __m256i*) (q8 + 64 * J));
+        const __m256i y1 = _mm256_loadu_si256((const __m256i*) (q8 + 64 * J + 32));
+        acc[k] = DPWSSD(acc[k], DPBUSD(z, lo, y0), scl);
+        acc[k] = DPWSSD(acc[k], DPBUSD(z, hi, y1), sch);
+    }
+}
+
+template <bool kQ5, int R>
+KT void k_rows(const KBlock<kQ5>* w, const block_q8_K* const* y, int nb, float* s) {
+    __m256 a[R];
+    __m128 m[R];
+    float sm[R];
+    for (int k = 0; k < R; ++k) a[k] = _mm256_setzero_ps(), m[k] = _mm_setzero_ps(), sm[k] = 0.f;
+    for (int i = 0; i < nb; ++i) {
+        const KBlock<kQ5>& x = w[i];
+        uint32_t u[4];
+        k_scales(x.scales, u);
+        const __m256i ms = _mm256_cvtepu8_epi16(_mm_set_epi32((int) u[3], (int) u[2], (int) u[1], (int) u[0]));
+        const __m128i mins = _mm256_extracti128_si256(ms, 1);
+        const __m256i sc = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(ms));
+        __m256i qh = _mm256_setzero_si256();
+        if constexpr (kQ5) qh = _mm256_loadu_si256((const __m256i*) x.qh);
+        __m256i acc[R];
+        for (int k = 0; k < R; ++k) acc[k] = _mm256_setzero_si256();
+        k_rows_step<0, kQ5, R>(acc, x.qs, qh, y, i, sc);
+        k_rows_step<1, kQ5, R>(acc, x.qs, qh, y, i, sc);
+        k_rows_step<2, kQ5, R>(acc, x.qs, qh, y, i, sc);
+        k_rows_step<3, kQ5, R>(acc, x.qs, qh, y, i, sc);
+        for (int k = 0; k < R; ++k) {   // k_block's float part, as it has it
+            const block_q8_K& Y = y[k][i];
+            const float d = Y.d * _cvtsh_ss(x.d);
+            const float dmin = -Y.d * _cvtsh_ss(x.dmin);
+            const __m128i prod = _mm_madd_epi16(mins, k_q8s(Y));
+            if constexpr (kQ5) {
+                const __m128i z = _mm_setzero_si128();
+                sm[k] += dmin * _mm_extract_epi32(_mm_hadd_epi32(_mm_hadd_epi32(prod, z), z), 0);
+            } else {
+                m[k] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), m[k]);
+            }
+            a[k] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(acc[k]), a[k]);
+        }
+    }
+    for (int k = 0; k < R; ++k) s[k] = k_total<kQ5>(a[k], m[k], sm[k]);
+}
+
+template <int G, int R>
+KT inline void q6k_rows_step(__m256i* acc, __m256i q, const block_q8_K* const* y, int i, __m256i sc) {
+    constexpr int a = (2 * G) % 8, b = (2 * G + 1) % 8;
+    const __m256i scg = _mm256_permutevar8x32_epi32(sc, _mm256_setr_epi32(a, a, a, a, b, b, b, b));
+    for (int k = 0; k < R; ++k) {
+        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[k][i].qs + 32 * G));
+        acc[k] = DPWSSD(acc[k], DPBUSD(_mm256_setzero_si256(), q, yv), scg);
+    }
+}
+
+template <int R>
+KT void q6k_rows(const block_q6_K* w, const block_q8_K* const* y, int nb, float* s) {
+    const __m256i m3 = _mm256_set1_epi8(3), m15 = _mm256_set1_epi8(15);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    __m256 a[R];
+    for (int k = 0; k < R; ++k) a[k] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const block_q6_K& x = w[i];
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x.scales);
+        const __m256i sc_lo = _mm256_and_si256(_mm256_cvtepi8_epi32(scales), low16);
+        const __m256i sc_hi = _mm256_and_si256(_mm256_cvtepi8_epi32(_mm_srli_si128(scales, 8)), low16);
+        __m256i acc[R];
+        for (int k = 0; k < R; ++k) acc[k] = _mm256_setzero_si256();
+        for (int j = 0; j < 2; ++j) {
+            const __m256i l1 = _mm256_loadu_si256((const __m256i*) (x.ql + 64 * j));
+            const __m256i l2 = _mm256_loadu_si256((const __m256i*) (x.ql + 64 * j + 32));
+            const __m256i h = _mm256_loadu_si256((const __m256i*) (x.qh + 32 * j));
+            const __m256i q0 = _mm256_or_si256(_mm256_and_si256(l1, m15), _mm256_slli_epi16(_mm256_and_si256(h, m3), 4));
+            const __m256i q1 = _mm256_or_si256(_mm256_and_si256(l2, m15),
+                                               _mm256_slli_epi16(_mm256_and_si256(h, _mm256_set1_epi8(12)), 2));
+            const __m256i q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m15),
+                                               _mm256_and_si256(h, _mm256_set1_epi8(48)));
+            const __m256i q3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l2, 4), m15),
+                                               _mm256_srli_epi16(_mm256_and_si256(h, _mm256_set1_epi8(-64)), 2));
+            if (j == 0) {
+                q6k_rows_step<0, R>(acc, q0, y, i, sc_lo);
+                q6k_rows_step<1, R>(acc, q1, y, i, sc_lo);
+                q6k_rows_step<2, R>(acc, q2, y, i, sc_lo);
+                q6k_rows_step<3, R>(acc, q3, y, i, sc_lo);
+            } else {
+                q6k_rows_step<4, R>(acc, q0, y, i, sc_hi);
+                q6k_rows_step<5, R>(acc, q1, y, i, sc_hi);
+                q6k_rows_step<6, R>(acc, q2, y, i, sc_hi);
+                q6k_rows_step<7, R>(acc, q3, y, i, sc_hi);
+            }
+        }
+        const __m256i sc16 = _mm256_cvtepi8_epi16(scales);
+        for (int k = 0; k < R; ++k) {   // q6k_block's tail, as it has it
+            const block_q8_K& Y = y[k][i];
+            const float d = Y.d * _cvtsh_ss(x.d);
+            const __m256i q8sclsub =
+                _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*) Y.bsums), sc16), 5);
+            const __m256i sk = _mm256_sub_epi32(acc[k], q8sclsub);
+            a[k] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sk), a[k]);
+        }
+    }
+    for (int k = 0; k < R; ++k) s[k] = hsum8(a[k]);
+}
+
 const Dots kDots = {STRATA_DOTS_NAME, fp4_dot2, fp4_dot1, iq4xs_dot2, iq4nl_dot1, q50_dot1,
-                    k_dot2<false>, k_dot2<true>, k_dot1<false>, k_dot1<true>, q6k_dot1};
+                    k_dot2<false>, k_dot2<true>, k_dot1<false>, k_dot1<true>, q6k_dot1,
+                    {nullptr, iq4xs_rows<1>, iq4xs_rows<2>, iq4xs_rows<3>, iq4xs_rows<4>},
+                    {nullptr, k_rows<false, 1>, k_rows<false, 2>, k_rows<false, 3>, k_rows<false, 4>},
+                    {nullptr, k_rows<true, 1>, k_rows<true, 2>, k_rows<true, 3>, k_rows<true, 4>},
+                    {nullptr, q6k_rows<1>, q6k_rows<2>, q6k_rows<3>, q6k_rows<4>}};

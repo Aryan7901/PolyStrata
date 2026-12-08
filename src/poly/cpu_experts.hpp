@@ -68,6 +68,10 @@ struct Act {
 /// where the CPU and the format have one (false, the default; STRATA_CPU_GGML=1 starts it at true).
 void cpu_experts_use_ggml(bool on);
 
+/// Tests and benchmarks: an expert several of a call's tokens chose computed for them together (true, the default;
+/// STRATA_CPU_ROWS=0 starts it at false), or for each on its own.  The results are the same bits either way.
+void cpu_experts_use_rows(bool on);
+
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
 

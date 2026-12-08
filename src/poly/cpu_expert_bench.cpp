@@ -4,13 +4,18 @@
 // kernels are from ggml-cpu's dot products on the same calls (cpu_experts_use_ggml()), and how many output values
 // differ from ggml's in any bit; the exit status is 1 when one does.
 //
-// usage: poly_cpu_expert_bench GU_TYPE [D_TYPE] [experts_per_call] [threads] [calls] [--check]
+// usage: poly_cpu_expert_bench GU_TYPE [D_TYPE] [experts_per_call] [threads] [calls] [--check] [--check-rows]
 //   types by ggml name: nvfp4 q8_0 q4_K q5_K q6_K iq4_xs q5_0 iq4_nl ...; D_TYPE defaults to GU_TYPE
+//   POLY_BENCH_ROWS=R: R tokens a call (a verify window), each with experts_per_call experts; token 0's are random and
+//   each of the others' is token 0's k-th with probability POLY_BENCH_SHARE (default 1), else random.  GB/s counts
+//   each distinct expert's bytes once a call.  --check-rows: every value against the same call computed a token at a
+//   time (cpu_experts_use_rows(false)); exit 1 when one differs in any bit.
 #include "cpu_experts.hpp"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,11 +43,14 @@ int type_of(const std::string& name) {
 
 int main(int argc, char** argv) {
     std::vector<std::string> args;
-    bool check = false;
+    bool check = false, check_rows = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--check") check = true;
+        else if (std::string(argv[i]) == "--check-rows") check_rows = true;
         else args.push_back(argv[i]);
     }
+    const int rows = std::getenv("POLY_BENCH_ROWS") ? std::max(1, std::atoi(std::getenv("POLY_BENCH_ROWS"))) : 1;
+    const double share = std::getenv("POLY_BENCH_SHARE") ? std::atof(std::getenv("POLY_BENCH_SHARE")) : 1.0;
     const int gt = type_of(args.size() > 0 ? args[0] : "nvfp4");
     const int dt = args.size() > 1 ? type_of(args[1]) : gt;
     const int per_call = args.size() > 2 ? std::atoi(args[2].c_str()) : 2;
@@ -80,7 +88,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::vector<float> x(n_embd), out(n_embd), ref(n_embd);
+    std::vector<float> x((size_t) rows * n_embd), out((size_t) rows * n_embd), ref((size_t) rows * n_embd);
     for (float& v : x) v = nd(rng) * 50.f;
     Workers workers(threads);
     Act act;
@@ -90,26 +98,35 @@ int main(int argc, char** argv) {
     std::uniform_int_distribution<int> pick(0, pool - 1);
     double sum = 0.0, err2 = 0.0, ref2 = 0.0, maxrel = 0.0;
     long long n_values = 0, n_differ = 0;   // output values, and those whose bits are not ggml's
-    std::vector<CpuExpert> ex((size_t) per_call);
+    std::vector<CpuExpert> ex((size_t) per_call * rows);
+    std::uniform_real_distribution<double> coin(0.0, 1.0);
+    long long distinct = 0;   // experts a call reads, all calls
     auto run = [&](int i) {
-        for (int k = 0; k < per_call; ++k) {
-            const uint8_t* p = wp + one * (size_t) pick(rng);
-            ex[(size_t) k] = CpuExpert{p, p + gu, p + 2 * gu, 0.125f, 0, 1.f, 1.f};
-        }
-        cpu_experts(workers, ex.data(), per_call, 1, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, out.data());
+        std::vector<const uint8_t*> seen;
+        for (int t = 0; t < rows; ++t)
+            for (int k = 0; k < per_call; ++k) {
+                const uint8_t* p = t > 0 && coin(rng) < share ? ex[(size_t) k].gate : wp + one * (size_t) pick(rng);
+                ex[(size_t) t * per_call + k] = CpuExpert{p, p + gu, p + 2 * gu, 0.125f, t, 1.f, 1.f};
+                if (std::find(seen.begin(), seen.end(), p) == seen.end()) seen.push_back(p);
+            }
+        if (i >= 0) distinct += (long long) seen.size();
+        const int n = per_call * rows;
+        cpu_experts(workers, ex.data(), n, rows, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, out.data());
         if (i >= 0)
             for (float v : out) sum += v;
-        if (check) {
-            cpu_experts_use_ggml(true);
-            cpu_experts(workers, ex.data(), per_call, 1, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, ref.data());
+        if (check || check_rows) {
+            if (check) cpu_experts_use_ggml(true);
+            else cpu_experts_use_rows(false);
+            cpu_experts(workers, ex.data(), n, rows, gt, gt, dt, n_embd, n_ff, x.data(), INFINITY, act, ref.data());
             cpu_experts_use_ggml(false);
+            cpu_experts_use_rows(true);
             double e2 = 0, r2 = 0;
-            for (int j = 0; j < n_embd; ++j) {
+            for (size_t j = 0; j < out.size(); ++j) {
                 n_differ += std::memcmp(&out[j], &ref[j], sizeof(float)) != 0;
                 e2 += (double) (out[j] - ref[j]) * (out[j] - ref[j]);
                 r2 += (double) ref[j] * ref[j];
             }
-            n_values += n_embd;
+            n_values += (long long) out.size();
             err2 += e2;
             ref2 += r2;
             maxrel = std::max(maxrel, std::sqrt(e2 / std::max(r2, 1e-30)));
@@ -120,13 +137,15 @@ int main(int argc, char** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < calls; ++i) run(i);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const double bytes = (double) (2 * gu + dn) * per_call * calls;
-    std::printf("%s/%s: %d experts a call, %d threads: %.1f us a call, %.1f GB/s of weights, checksum %.6g",
-                ggml_type_name((ggml_type) gt), ggml_type_name((ggml_type) dt), per_call, threads, s / calls * 1e6,
-                bytes / s / 1e9, sum);
-    if (check)
-        std::printf("; vs ggml: rel err %.3g (max a call %.3g), %lld of %lld values differ in any bit",
-                    std::sqrt(err2 / std::max(ref2, 1e-30)), maxrel, n_differ, n_values);
+    const double bytes = (double) (2 * gu + dn) * (double) distinct;
+    std::printf("%s/%s: %d experts a token, %d tokens (share %.2f, %.2f distinct experts a call), %d threads: %.1f us a "
+                "call, %.1f GB/s of weights, checksum %.6g",
+                ggml_type_name((ggml_type) gt), ggml_type_name((ggml_type) dt), per_call, rows, share,
+                (double) distinct / calls, threads, s / calls * 1e6, bytes / s / 1e9, sum);
+    if (check || check_rows)
+        std::printf("; vs %s: rel err %.3g (max a call %.3g), %lld of %lld values differ in any bit",
+                    check ? "ggml" : "a token at a time", std::sqrt(err2 / std::max(ref2, 1e-30)), maxrel, n_differ,
+                    n_values);
     std::printf("\n");
-    return check && n_differ > 0 ? 1 : 0;
+    return (check || check_rows) && n_differ > 0 ? 1 : 0;
 }
