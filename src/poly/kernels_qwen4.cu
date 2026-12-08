@@ -3,6 +3,7 @@
 // ggml ops they use (rms_norm, rope NeoX, lightning_indexer, top_k_mask, flash attention).
 #include "kernels_qwen4.hpp"
 
+#include "qwen4_kv_nvfp4.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -602,15 +603,62 @@ __global__ void __launch_bounds__(256) idx_score_kernel(const float* __restrict_
 }
 
 constexpr int ATT_DIM = 256, ATT_TILE = 16;
+// The caches' formats the attention kernels read: fp16, q8_0 (codes and fp16 scales apart), NVFP4 (qwen4_kv_nvfp4.hpp)
+constexpr int KV_F16 = 0, KV_Q8 = 1, KV_FP4 = 2;
+constexpr int FP4_HEAD = (int) kv_nvfp4_head_bytes(ATT_DIM);   // 144
+
+// Eight NVFP4 values (the nibbles of w, the first in bits 3:0) times the block scale `sc` (its E4M3 byte), as the
+// halves of an fp16 cache would hold them, two to a word: exact (every E2M1 * E4M3 product is an fp16).
+//  - a nibble's sign and magnitude bits go to bits 15 and 11:9 of a half, which is then its value * 2^-14 (0.5 a
+//    subnormal): for a byte y, y * (2^9 + 2^21) puts the magnitudes at 11:9 and 27:25, y * (2^12 + 2^24) the signs
+//    at 15 and 31;
+//  - an E4M3 byte c shifted to a half's bits 14:7 is its value * 2^-8, subnormals too; times 2^14 that is the scale
+//    * 2^6, a normal half (2^-3 .. 28672);
+//  - value * 2^-14 times scale * 2^6 is value * scale * 2^-8: a multiple of 2^-18 of at most 6 significant bits,
+//    exact; times 2^8 it is the value.
+// A NaN scale (0x7F) gives NaN halves, as vLLM reads it.
+__device__ __forceinline__ uint32_t fp4_scale6(uint32_t sc) {
+    const uint32_t b = (sc & 0xFFu) * 0x00800080u;   // the byte at bits 14:7 of both halves
+    half2 s = __hmul2(*reinterpret_cast<const half2*>(&b), __float2half2_rn(16384.0f));
+    if ((sc & 0x7Fu) == 0x7Fu) s = __float2half2_rn(__int_as_float(0x7fc00000));
+    return *reinterpret_cast<uint32_t*>(&s);
+}
+__device__ __forceinline__ uint32_t fp4_pair(uint32_t y, uint32_t s6) {   // y: one byte, two values
+    const uint32_t h = ((y * 0x00200200u) & 0x0E000E00u) | ((y * 0x01001000u) & 0x80008000u);
+    half2 v = __hmul2(__hmul2(*reinterpret_cast<const half2*>(&h), *reinterpret_cast<const half2*>(&s6)),
+                      __float2half2_rn(256.0f));
+    return *reinterpret_cast<uint32_t*>(&v);
+}
+// (The card's own conversion, cvt.rn.f16x2.e2m1x2, needs a family-specific build (sm_120f): measured bit-identical
+// and 2-2.5% faster in these kernels, ~0.05% of a prompt's time; not worth a family-specific target.)
+__device__ __forceinline__ uint4 fp4x8_halves(uint32_t w, uint32_t sc) {
+    const uint32_t s6 = fp4_scale6(sc);
+    return make_uint4(fp4_pair(w & 0xFFu, s6), fp4_pair((w >> 8) & 0xFFu, s6), fp4_pair((w >> 16) & 0xFFu, s6),
+                      fp4_pair(w >> 24, s6));
+}
+// the same eight values as floats
+__device__ __forceinline__ void fp4x8_floats(uint32_t w, uint32_t sc, float* out) {
+    const uint4 h = fp4x8_halves(w, sc);
+    const uint32_t hw[4] = {h.x, h.y, h.z, h.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 f = __half22float2(*reinterpret_cast<const half2*>(&hw[k]));
+        out[2 * k] = f.x;
+        out[2 * k + 1] = f.y;
+    }
+}
 
 // A block a token, a key head and a split of its picked rows; a warp a query head of the group, lane l holding
 // values l, l + 32, ... of the head.  The picked rows come a tile at a time through shared memory as floats.
-template <bool Q8>
+// DENSE: no list - token t's rows are 0 .. pos + t, in order (QSA's attention up to its dense limit).
+template <int KV, bool DENSE>
 __global__ void __launch_bounds__(256) sel_attend_kernel(const float* __restrict__ q, const half* __restrict__ kc,
                                                          const half* __restrict__ vc, const int8_t* __restrict__ kcode,
                                                          const half* __restrict__ kscale,
                                                          const int8_t* __restrict__ vcode,
                                                          const half* __restrict__ vscale,
+                                                         const uint8_t* __restrict__ k4,
+                                                         const uint8_t* __restrict__ v4,
                                                          const int32_t* __restrict__ sel, int sel_stride, int n_top,
                                                          int kpool, long long pos, float* __restrict__ part,
                                                          float* __restrict__ out, int n_head, int kv_heads,
@@ -625,11 +673,11 @@ __global__ void __launch_bounds__(256) sel_attend_kernel(const float* __restrict
     const int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
     const int h = kvh * group + warp;
     const long long p = pos + tok;
-    const int n_sel = n_top * kpool + int((p + 1) % kpool);
+    const int n_sel = DENSE ? int(p + 1) : n_top * kpool + int((p + 1) % kpool);
     const int chunk = (n_sel + splits - 1) / splits;
     const int lo = min(n_sel, split * chunk), hi = min(n_sel, lo + chunk);
-    const int32_t* list = sel + size_t(tok) * sel_stride;
-    const size_t row_n = size_t(kv_heads) * ATT_DIM;
+    const int32_t* list = DENSE ? nullptr : sel + size_t(tok) * sel_stride;
+    const size_t row_n = size_t(kv_heads) * ATT_DIM, row_b = size_t(kv_heads) * FP4_HEAD;
     float qv[PER], acc[PER];
     const float* qh = q + (size_t(tok) * n_head + h) * ATT_DIM;
 #pragma unroll
@@ -640,12 +688,21 @@ __global__ void __launch_bounds__(256) sel_attend_kernel(const float* __restrict
     float m = -INFINITY, l = 0.0f;
     for (int j0 = lo; j0 < hi; j0 += ATT_TILE) {
         const int nt = min(ATT_TILE, hi - j0);
-        if (threadIdx.x < ATT_TILE) rows_s[threadIdx.x] = threadIdx.x < nt ? list[j0 + threadIdx.x] : 0;
+        if (threadIdx.x < ATT_TILE)
+            rows_s[threadIdx.x] = threadIdx.x < nt ? (DENSE ? j0 + int(threadIdx.x) : list[j0 + threadIdx.x]) : 0;
         __syncthreads();
-        for (int i = threadIdx.x; i < nt * ATT_DIM; i += blockDim.x) {
+        if constexpr (KV == KV_FP4) {   // eight values a thread: a word of codes and its block's scale
+            for (int i = threadIdx.x; i < nt * (ATT_DIM / 8); i += blockDim.x) {
+                const int r = i / (ATT_DIM / 8), d = 8 * (i % (ATT_DIM / 8));
+                const size_t b = size_t(rows_s[r]) * row_b + size_t(kvh) * FP4_HEAD;
+                fp4x8_floats(*reinterpret_cast<const uint32_t*>(k4 + b + d / 2), k4[b + ATT_DIM / 2 + d / 16], &kt[r][d]);
+                fp4x8_floats(*reinterpret_cast<const uint32_t*>(v4 + b + d / 2), v4[b + ATT_DIM / 2 + d / 16], &vt[r][d]);
+            }
+        }
+        for (int i = threadIdx.x; i < nt * ATT_DIM && KV != KV_FP4; i += blockDim.x) {
             const int r = i / ATT_DIM, d = i % ATT_DIM;
             const size_t e = size_t(rows_s[r]) * row_n + size_t(kvh) * ATT_DIM + d;
-            if constexpr (Q8) {
+            if constexpr (KV == KV_Q8) {
                 kt[r][d] = float(kcode[e]) * __half2float(kscale[e / 32]);
                 vt[r][d] = float(vcode[e]) * __half2float(vscale[e / 32]);
             } else {
@@ -799,11 +856,24 @@ __global__ void __launch_bounds__(1024) tile_compact_kernel(const unsigned char*
     if (threadIdx.x == 0) count[tile] = min(base, list_stride);
 }
 
+// --kv nvfp4's dense prompt rows: tile t's list is every block up to its last token's, each with every token's bit
+// (the attention kernel masks a row to the cells not after its own token).  A block of threads a tile.
+__global__ void tile_dense_kernel(int32_t* __restrict__ list, int list_stride, int* __restrict__ count, long long pos,
+                                  int n, int kpool) {
+    const int tile = blockIdx.x, tok0 = tile * TILE_TOKENS, tokens = min(TILE_TOKENS, n - tok0);
+    const int blocks = int((pos + tok0 + tokens - 1) / kpool) + 1;
+    int32_t* out = list + (size_t) tile * list_stride;
+    for (int b = threadIdx.x; b < blocks; b += blockDim.x) out[b] = (int32_t) ((b << 8) | ((1 << TILE_TOKENS) - 1));
+    if (threadIdx.x == 0) count[tile] = blocks;
+}
+
 // A tile's attention, as fattn.cu's fdec_kernel (S = Q K^T and O += P V on m16n8k16 tensor-core steps, the softmax's
 // max and sum per row, the keys' q8_0 codes exact as halves with their block scales on the sums), over its blocks'
 // cells 64 at a time: a row (token, head of the group) sees a cell where its token picked the cell's block (its bit)
 // and the cell is not after the token.  One CUDA block a tile and key group; rows: MT * 16 = TILE_TOKENS * Group.
-template <int MT, bool F16, int Group>
+// KV_FP4: kc and vc are NVFP4 rows, decoded to the halves an fp16 cache holds as they are loaded (fp4x8_halves), and
+// from there it is the fp16 path.
+template <int MT, int KV, int Group>
 __global__ void __launch_bounds__(TILE_WARPS * WARP)
 tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint16_t* __restrict__ ks,
                    const void* __restrict__ vc, const uint16_t* __restrict__ vs, const int32_t* __restrict__ list,
@@ -827,11 +897,13 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
         const float x = tok < tokens ? q[((size_t) (tok0 + tok) * n_head + grp * Group + row % Group) * kD + d] : 0.f;
         Qs[row * QS + d] = __float2half(x);
     }
+    constexpr bool F16 = KV != KV_Q8, FP4 = KV == KV_FP4;   // NVFP4 takes the fp16 path's arithmetic
     constexpr int E = F16 ? 2 : 1;
     constexpr uint32_t kZero = F16 ? 0u : 0x80808080u;
-    const size_t width = (size_t) kv_heads * kD, swidth = width / 32;
-    const char* kg = (const char*) kc + (size_t) grp * kD * E;
-    const char* vg = (const char*) vc + ((size_t) grp * kD + 64 * w + 8 * g8) * E;
+    const size_t width = (size_t) kv_heads * kD, swidth = width / 32, row_b = (size_t) kv_heads * FP4_HEAD;
+    const char* kg = FP4 ? (const char*) kc + (size_t) grp * FP4_HEAD : (const char*) kc + (size_t) grp * kD * E;
+    const char* vg = FP4 ? (const char*) vc + (size_t) grp * FP4_HEAD
+                         : (const char*) vc + ((size_t) grp * kD + 64 * w + 8 * g8) * E;
     const uint16_t* ksg = F16 ? nullptr : ks + (size_t) grp * (kD / 32);
     const uint16_t* vsg = F16 ? nullptr : vs + (size_t) grp * (kD / 32) + (64 * w + 8 * g8) / 32;
     float m[MT][2], l[MT][2], o[MT][8][4];
@@ -854,14 +926,22 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
         uint4 ksc[2][2] = {};
         uint4 vx[4][4];
         uint16_t vsc[4][4] = {};
+        uint32_t kw[2][8], kss[2][8], vw[4][4], vss[4][4];   // FP4: words and scale bytes, decoded where used
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int c = cells[16 * w + 8 * nt + g8];
 #pragma unroll
-            for (int b = 0; b < 8; ++b)
+            for (int b = 0; b < 8; ++b) {
+                if constexpr (FP4) {   // values 32b + 8t .. +7: 4 bytes and their block's scale (0, 0: zeros)
+                    const char* hb = kg + (size_t) c * row_b;
+                    kw[nt][b] = c < 0 ? 0u : *reinterpret_cast<const uint32_t*>(hb + 16 * b + 4 * t);
+                    kss[nt][b] = c < 0 ? 0u : (unsigned char) hb[kD / 2 + 2 * b + t / 2];
+                    continue;
+                }
                 kx[nt][b] = c < 0 ? make_uint4(kZero, kZero, kZero, kZero)
                           : F16 ? *reinterpret_cast<const uint4*>(kg + ((size_t) c * width + 32 * b + 8 * t) * E)
                                 : widen(*reinterpret_cast<const uint2*>(kg + (size_t) c * width + 32 * b + 8 * t));
+            }
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const int c2 = cells[16 * w + 8 * nt + 2 * t + j];
@@ -873,6 +953,12 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int c = cells[16 * kk + 2 * t + (i & 1) + 8 * (i >> 1)];
+                if constexpr (FP4) {   // values 64w + 8g8 .. +7
+                    const char* hb = vg + (size_t) c * row_b;
+                    vw[kk][i] = c < 0 ? 0u : *reinterpret_cast<const uint32_t*>(hb + 32 * w + 4 * g8);
+                    vss[kk][i] = c < 0 ? 0u : (unsigned char) hb[kD / 2 + 4 * w + g8 / 2];
+                    continue;
+                }
                 vx[kk][i] = c < 0 ? make_uint4(kZero, kZero, kZero, kZero)
                           : F16 ? *reinterpret_cast<const uint4*>(vg + (size_t) c * width * E)
                                 : widen(*reinterpret_cast<const uint2*>(vg + (size_t) c * width));
@@ -890,6 +976,11 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) c[mt][nt][0] = c[mt][nt][1] = c[mt][nt][2] = c[mt][nt][3] = 0.f;
+            uint4 kd[2];
+            if constexpr (FP4) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) kd[nt] = fp4x8_halves(kw[nt][b], kss[nt][b]);
+            }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int d = 32 * b + 8 * t + 4 * h;
@@ -897,8 +988,9 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     if constexpr (F16) {
-                        bk[nt][0] = h ? kx[nt][b].z : kx[nt][b].x;
-                        bk[nt][1] = h ? kx[nt][b].w : kx[nt][b].y;
+                        const uint4& kv = FP4 ? kd[nt] : kx[nt][b];
+                        bk[nt][0] = h ? kv.z : kv.x;
+                        bk[nt][1] = h ? kv.w : kv.y;
                     } else {
                         const uint32_t wd = (h ? kx[nt][b].y : kx[nt][b].x) ^ 0x80808080u;
                         bk[nt][0] = i8pair(wd, 0x4140);
@@ -999,11 +1091,17 @@ tile_attend_kernel(const float* __restrict__ q, const void* __restrict__ kc, con
                 a[mt][3] = *reinterpret_cast<const uint32_t*>(pp + 8 * PS + 8);
             }
             if constexpr (F16) {
+                uint4 vd[4];
+                if constexpr (FP4) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) vd[i] = fp4x8_halves(vw[kk][i], vss[kk][i]);
+                }
+                const uint4* vr = FP4 ? vd : vx[kk];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const uint32_t sel = j & 1 ? 0x7632 : 0x5410;
-                    const uint32_t b0 = __byte_perm(word(vx[kk][0], j / 2), word(vx[kk][1], j / 2), sel);
-                    const uint32_t b1 = __byte_perm(word(vx[kk][2], j / 2), word(vx[kk][3], j / 2), sel);
+                    const uint32_t b0 = __byte_perm(word(vr[0], j / 2), word(vr[1], j / 2), sel);
+                    const uint32_t b1 = __byte_perm(word(vr[2], j / 2), word(vr[3], j / 2), sel);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) mma16816(o[mt][j], a[mt], b0, b1);
                 }
@@ -1287,11 +1385,11 @@ __global__ void hc_alloc_kernel(int32_t* __restrict__ slot_of, int32_t* __restri
     }
 }
 
-// a block's kpool rows (codes then scales, K then V) from the host into slot `s`: 16 bytes a thread
+// a block's kpool rows (codes then scales, K then V) from the host into slot `s`: 16 bytes a thread.  code_b and
+// scale_b: a block's bytes of codes and of scales (NVFP4 rows: all codes, no scales).
 __device__ __forceinline__ void hc_copy_block(const int8_t* hkc, const uint16_t* hks, const int8_t* hvc,
                                               const uint16_t* hvs, int8_t* kc, uint16_t* ks, int8_t* vc,
-                                              uint16_t* vs, long long b, int s, int kpool, int row_n) {
-    const size_t code_b = (size_t) kpool * row_n, scale_b = (size_t) kpool * (row_n / 32) * sizeof(uint16_t);
+                                              uint16_t* vs, long long b, int s, size_t code_b, size_t scale_b) {
     const size_t n_code = code_b / 16, n_scale = scale_b / 16;
     const int4* src[4] = {(const int4*) (hkc + b * code_b), (const int4*) ((const uint8_t*) hks + b * scale_b),
                           (const int4*) (hvc + b * code_b), (const int4*) ((const uint8_t*) hvs + b * scale_b)};
@@ -1309,7 +1407,8 @@ __global__ void hc_copy_kernel(const int8_t* __restrict__ hkc, const uint16_t* _
                                const int8_t* __restrict__ hvc, const uint16_t* __restrict__ hvs, int8_t* kc,
                                uint16_t* ks, int8_t* vc, uint16_t* vs, const int32_t* __restrict__ slot_of,
                                const int32_t* __restrict__ misses, const uint32_t* __restrict__ ctr, int slots,
-                               int kpool, int row_n, long long pos, const long long* __restrict__ at, int rows) {
+                               int kpool, size_t code_b, size_t scale_b, long long pos,
+                               const long long* __restrict__ at, int rows) {
     if (at) pos = *at;
     const int n = (int) ctr[1];
     for (int i = blockIdx.x; i < n + rows; i += gridDim.x) {
@@ -1323,7 +1422,7 @@ __global__ void hc_copy_kernel(const int8_t* __restrict__ hkc, const uint16_t* _
             b = (pos + t + 1) / kpool;   // the block its own rows past the whole ones are in
             s = slots + t;
         }
-        hc_copy_block(hkc, hks, hvc, hvs, kc, ks, vc, vs, b, s, kpool, row_n);
+        hc_copy_block(hkc, hks, hvc, hvs, kc, ks, vc, vs, b, s, code_b, scale_b);
     }
 }
 
@@ -1345,12 +1444,11 @@ __global__ void hc_remap_kernel(int32_t* __restrict__ sel, int sel_stride, int n
 
 __global__ void hc_mirror_kernel(const int8_t* __restrict__ hkc, const uint16_t* __restrict__ hks,
                                  const int8_t* __restrict__ hvc, const uint16_t* __restrict__ hvs, int8_t* mkc,
-                                 uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, long long pos,
+                                 uint16_t* mks, int8_t* mvc, uint16_t* mvs, size_t cb, size_t sb, long long pos,
                                  const long long* __restrict__ at, int rows, int mrows) {
     if (at) pos = *at;
     const long long end = min(pos + rows, (long long) mrows);
     if (pos >= end) return;
-    const size_t cb = (size_t) row_n, sb = (size_t) (row_n / 32) * sizeof(uint16_t);
     const size_t n_code = (size_t) (end - pos) * cb / 16, n_scale = (size_t) (end - pos) * sb / 16;
     const size_t c0 = (size_t) pos * cb / 16, s0 = (size_t) pos * sb / 16;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_code; i += (size_t) gridDim.x * blockDim.x) {
@@ -1372,27 +1470,39 @@ void q4_hc_invalidate(const Q4HostCache& c, int kpool, int64_t pos, const long l
     ck("q4_hc_invalidate");
 }
 
+// A row's bytes of codes and of scales: q8_0 (row_n codes, row_n / 32 fp16 scales) or NVFP4 (all in its codes).
+static void hc_row_bytes(int row_n, bool fp4, size_t& cb, size_t& sb) {
+    cb = fp4 ? (size_t) (row_n / ATT_DIM) * FP4_HEAD : (size_t) row_n;
+    sb = fp4 ? 0 : (size_t) (row_n / 32) * sizeof(uint16_t);
+}
+
 void q4_hc_resolve(const Q4HostCache& c, int32_t* sel, int sel_stride, int n_top, int kpool, int64_t pos,
-                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream) {
+                   const long long* at, int rows, Kvq8 hk, Kvq8 hv, int row_n, void* stream, bool fp4) {
     if (rows <= 0) return;
     if (rows > c.tails || rows * n_top > c.slots) throw std::logic_error("q4_hc_resolve: more picks than slots");
-    if ((kpool * row_n) % 16 || (kpool * row_n / 32 * 2) % 16) throw std::invalid_argument("q4_hc_resolve: row size");
+    size_t cb, sb;
+    hc_row_bytes(row_n, fp4, cb, sb);
+    if ((kpool * cb) % 16 || (kpool * sb) % 16 || (fp4 && row_n % ATT_DIM))
+        throw std::invalid_argument("q4_hc_resolve: row size");
     hc_begin_kernel<<<1, 1, 0, cs(stream)>>>(c.ctr);
     hc_mark_kernel<<<dim3(grid(n_top, 256), rows), 256, 0, cs(stream)>>>(sel, sel_stride, n_top, kpool, c.slot_of,
                                                                         c.want, c.stamp, c.misses, c.ctr);
     hc_alloc_kernel<<<1, 1024, 0, cs(stream)>>>(c.slot_of, c.owner, c.stamp, c.misses, c.ctr, c.slots);
     hc_copy_kernel<<<256, 128, 0, cs(stream)>>>(hk.codes, hk.scales, hv.codes, hv.scales, c.kc, c.ks, c.vc, c.vs,
-                                                c.slot_of, c.misses, c.ctr, c.slots, kpool, row_n, (long long) pos, at,
-                                                rows);
+                                                c.slot_of, c.misses, c.ctr, c.slots, kpool, (size_t) kpool * cb,
+                                                (size_t) kpool * sb, (long long) pos, at, rows);
     hc_remap_kernel<<<dim3(grid(n_top * kpool + kpool, 256), rows), 256, 0, cs(stream)>>>(
         sel, sel_stride, n_top, kpool, c.slot_of, c.slots, (long long) pos, at);
     ck("q4_hc_resolve");
 }
 
 void q4_hc_mirror(Kvq8 hk, Kvq8 hv, int8_t* mkc, uint16_t* mks, int8_t* mvc, uint16_t* mvs, int row_n, int64_t pos,
-                  const long long* at, int rows, int mrows, void* stream) {
+                  const long long* at, int rows, int mrows, void* stream, bool fp4) {
     if (rows <= 0 || (!at && pos >= mrows)) return;
-    hc_mirror_kernel<<<64, 256, 0, cs(stream)>>>(hk.codes, hk.scales, hv.codes, hv.scales, mkc, mks, mvc, mvs, row_n,
+    size_t cb, sb;
+    hc_row_bytes(row_n, fp4, cb, sb);
+    if (cb % 16 || sb % 16) throw std::invalid_argument("q4_hc_mirror: row size");
+    hc_mirror_kernel<<<64, 256, 0, cs(stream)>>>(hk.codes, hk.scales, hv.codes, hv.scales, mkc, mks, mvc, mvs, cb, sb,
                                                  (long long) pos, at, rows, mrows);
     ck("q4_hc_mirror");
 }
@@ -1403,22 +1513,23 @@ size_t q4_sel_part_floats(int rows, int n_head, int splits, int dim) {
 
 void q4_sel_attend(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                    int sel_stride, int n_top, int kpool, int64_t pos, int rows, float* part, int splits, float* out,
-                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at) {
+                   int dim, int n_head, int kv_heads, float scale, void* stream, const long long* at,
+                   const uint8_t* k4, const uint8_t* v4) {
     if (rows <= 0) return;
     if (dim != ATT_DIM || n_head % kv_heads != 0 || n_head / kv_heads > 8)
         throw std::invalid_argument("q4_sel_attend: heads of 256 values, 8 query heads a key head at most");
+    if (!sel && !k4) throw std::invalid_argument("q4_sel_attend: the dense form reads NVFP4 caches only");
     splits = std::max(1, splits);
     const dim3 g(splits, kv_heads, rows);
-    if (kq.codes)
-        sel_attend_kernel<true><<<g, 256, 0, cs(stream)>>>(q, nullptr, nullptr, kq.codes, (const half*) kq.scales,
-                                                            vq.codes, (const half*) vq.scales, sel, sel_stride, n_top,
-                                                            kpool, (long long) pos, part, out, n_head, kv_heads, scale,
-                                                            at);
-    else
-        sel_attend_kernel<false><<<g, 256, 0, cs(stream)>>>(q, (const half*) kc, (const half*) vc, nullptr, nullptr,
-                                                             nullptr, nullptr, sel, sel_stride, n_top, kpool,
-                                                             (long long) pos, part, out, n_head, kv_heads, scale,
-                                                             at);
+    const auto run = [&](auto kernel) {
+        kernel<<<g, 256, 0, cs(stream)>>>(q, (const half*) kc, (const half*) vc, kq.codes, (const half*) kq.scales,
+                                          vq.codes, (const half*) vq.scales, k4, v4, sel, sel_stride, n_top, kpool,
+                                          (long long) pos, part, out, n_head, kv_heads, scale, at);
+    };
+    if (k4 && !sel) run(sel_attend_kernel<KV_FP4, true>);
+    else if (k4) run(sel_attend_kernel<KV_FP4, false>);
+    else if (kq.codes) run(sel_attend_kernel<KV_Q8, false>);
+    else run(sel_attend_kernel<KV_F16, false>);
     if (splits > 1) sel_combine_kernel<<<rows * n_head, ATT_DIM, 0, cs(stream)>>>(part, out, splits);
     ck("q4_sel_attend");
 }
@@ -1433,27 +1544,69 @@ int q4_tile_tokens() { return TILE_TOKENS; }
 bool q4_sel_attend_tiles(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq, Kvq8 vq, const int32_t* sel,
                          int sel_stride, int n_top, int kpool, int64_t pos, int n, unsigned char* masks,
                          size_t mask_bytes, int32_t* list, int* count, float* out, int dim, int n_head, int kv_heads,
-                         float scale, void* stream) {
+                         float scale, void* stream, const uint8_t* k4, const uint8_t* v4) {
     if (n <= 0) return true;
     if (dim != ATT_DIM || n_head / kv_heads != 8 || n_head % kv_heads != 0) return false;
     const int tiles = (n + TILE_TOKENS - 1) / TILE_TOKENS;
     const int pools = int((pos + n) / kpool) + 1;
     const size_t mpools = size_t(pools + 7) / 4 * 4;
-    if ((size_t) tiles * mpools > mask_bytes) return false;
     const int stride = q4_tile_list_stride(n_top);
-    cudaMemsetAsync(masks, 0, (size_t) tiles * mpools, cs(stream));
-    tile_mark_kernel<<<n, 256, 0, cs(stream)>>>(sel, sel_stride, n_top, kpool, (long long) pos, masks, mpools);
-    tile_compact_kernel<<<tiles, 1024, 0, cs(stream)>>>(masks, mpools, list, stride, count, pools);
+    if (!sel) {   // dense: a tile's every block up to its last token's (the kernel masks each row causally)
+        if (!k4) return false;
+        if (pools > stride) return false;
+        tile_dense_kernel<<<tiles, 256, 0, cs(stream)>>>(list, stride, count, (long long) pos, n, kpool);
+    } else {
+        if ((size_t) tiles * mpools > mask_bytes) return false;
+        cudaMemsetAsync(masks, 0, (size_t) tiles * mpools, cs(stream));
+        tile_mark_kernel<<<n, 256, 0, cs(stream)>>>(sel, sel_stride, n_top, kpool, (long long) pos, masks, mpools);
+        tile_compact_kernel<<<tiles, 1024, 0, cs(stream)>>>(masks, mpools, list, stride, count, pools);
+    }
     const dim3 g(tiles, kv_heads);
-    if (kq.codes)
-        tile_attend_kernel<2, false, 8><<<g, TILE_WARPS * WARP, 0, cs(stream)>>>(
+    if (k4)
+        tile_attend_kernel<2, KV_FP4, 8><<<g, TILE_WARPS * WARP, 0, cs(stream)>>>(
+            q, k4, nullptr, v4, nullptr, list, stride, count, (long long) pos, n, n_head, kv_heads, scale, out);
+    else if (kq.codes)
+        tile_attend_kernel<2, KV_Q8, 8><<<g, TILE_WARPS * WARP, 0, cs(stream)>>>(
             q, kq.codes, kq.scales, vq.codes, vq.scales, list, stride, count, (long long) pos, n, n_head, kv_heads,
             scale, out);
     else
-        tile_attend_kernel<2, true, 8><<<g, TILE_WARPS * WARP, 0, cs(stream)>>>(
+        tile_attend_kernel<2, KV_F16, 8><<<g, TILE_WARPS * WARP, 0, cs(stream)>>>(
             q, kc, nullptr, vc, nullptr, list, stride, count, (long long) pos, n, n_head, kv_heads, scale, out);
     ck("q4_sel_attend_tiles");
     return true;
+}
+
+// ---- --kv nvfp4: the store
+
+namespace {
+
+// A block of 128 threads a token's head: thread i the values 2i and 2i + 1, the 8 threads of a block of 16 values
+// together for its largest magnitude; vLLM's rule (qwen4_kv_nvfp4.hpp).  The row: *at (a recorded launch) or pos,
+// plus the token, modulo ring when ring > 0.
+__global__ void __launch_bounds__(128) store_fp4_kernel(const float* __restrict__ x, uint8_t* __restrict__ dst,
+                                                        int kv_heads, long long pos, const long long* __restrict__ at,
+                                                        int ring) {
+    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const float2 v = reinterpret_cast<const float2*>(x + ((size_t) t * kv_heads + h) * ATT_DIM)[i];
+    float amax = kv_nvfp4_absmax(kv_nvfp4_absmax(0.0f, v.x), v.y);
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float s = kv_nvfp4_code_scale(amax);
+    long long row = (at ? *at : pos) + t;
+    if (ring > 0) row %= ring;
+    uint8_t* head = dst + ((size_t) row * kv_heads + h) * FP4_HEAD;
+    head[i] = (uint8_t) (kv_nvfp4_code(v.x, s) | (kv_nvfp4_code(v.y, s) << 4));
+    if ((i & 7) == 0) head[ATT_DIM / 2 + i / 8] = (uint8_t) kv_nvfp4_scale_byte(amax);
+}
+
+}  // namespace
+
+void q4_store_fp4(const float* x, uint8_t* cache, int dim, int kv_heads, int64_t pos, const long long* at, int rows,
+                  int ring, void* stream) {
+    if (rows <= 0) return;
+    if (dim != ATT_DIM) throw std::invalid_argument("q4_store_fp4: heads of 256 values");
+    store_fp4_kernel<<<dim3(kv_heads, rows), 128, 0, cs(stream)>>>(x, cache, kv_heads, (long long) pos, at, ring);
+    ck("q4_store_fp4");
 }
 
 }  // namespace strata::poly

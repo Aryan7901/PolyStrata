@@ -2252,6 +2252,12 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   target_include_directories(poly_shortconv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                         ${_strata_gpu_include_directories})
   target_link_libraries(poly_shortconv_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  # --kv nvfp4 (Qwen4): the codec exhaustively, the store against the host bit for bit, the readers against the fp16
+  # readers of the same values and fp64; needs a card, so it is run by hand
+  add_executable(poly_qwen4_nvfp4_test src/poly/qwen4_nvfp4_test.cu src/poly/kernels_qwen4.cu)
+  target_include_directories(poly_qwen4_nvfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qwen4_nvfp4_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   # DeepSeek V4's kernels against the same arithmetic on the host; needs a card, so it is run by hand
   add_executable(poly_dsv4_test src/poly/dsv4_test.cu src/poly/kernels_dsv4.cu src/poly/kernels_inkling.cu src/poly/kernels_qwen4.cu)
   target_include_directories(poly_dsv4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
