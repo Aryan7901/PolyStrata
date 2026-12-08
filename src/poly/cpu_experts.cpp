@@ -237,6 +237,11 @@ struct Dots {
     float (*q4k_dot1)(const block_q4_K*, const block_q8_K*, int);
     float (*q5k_dot1)(const block_q5_K*, const block_q8_K*, int);
     float (*q6k_dot1)(const block_q6_K*, const block_q8_K*, int);
+    // one weight row against R = 1..4 activations (index R), each result the one-row product's bits
+    void (*iq4xs_rows[5])(const block_iq4_xs*, const ReadyK4* const*, int, float*);
+    void (*q4k_rows[5])(const block_q4_K*, const block_q8_K* const*, int, float*);
+    void (*q5k_rows[5])(const block_q5_K*, const block_q8_K* const*, int, float*);
+    void (*q6k_rows[5])(const block_q6_K*, const block_q8_K* const*, int, float*);
 };
 
 // compiled for these sets whatever the unit's flags (the engine is built for any x86-64), used where the CPU has them
@@ -268,6 +273,32 @@ const bool kQ6kDots = [] {
     const char* s = std::getenv("STRATA_CPU_Q6K");
     return s && std::atoi(s) == 1;
 }();
+
+// An expert that several of a call's tokens chose: its rows against their activations together (Dots::*_rows), the
+// same bits as one token at a time.  STRATA_CPU_ROWS=0: one at a time.
+std::atomic<bool> g_rows{[] {
+    const char* s = std::getenv("STRATA_CPU_ROWS");
+    return !(s && std::atoi(s) == 0);
+}()};
+
+// STRATA_CPU_ROWS_STATS=1: how often a call's tokens share their experts, printed at exit
+struct RowsStats {
+    std::atomic<long long> calls[9] = {}, uses[9] = {}, runs[9] = {}, shared[9] = {};
+    const bool on = [] {
+        const char* s = std::getenv("STRATA_CPU_ROWS_STATS");
+        return s && std::atoi(s) == 1;
+    }();
+    ~RowsStats() {
+        if (!on) return;
+        for (int r = 1; r <= 8; ++r)
+            if (calls[r] > 0)
+                std::fprintf(stderr, "STRATA_CPU_ROWS_STATS %d tokens: %lld calls, %.2f expert uses a call, %.2f experts, "
+                             "%.1f%% of uses in an expert another token of the call chose too\n", r, calls[r].load(),
+                             (double) uses[r] / calls[r], (double) runs[r] / calls[r],
+                             100.0 * (double) shared[r] / std::max(1ll, uses[r].load()));
+    }
+};
+RowsStats g_rows_stats;
 
 // The set this CPU runs, or none (ggml's products for every type).  STRATA_CPU_ISA=avxvnni | avx512vnni | none picks
 // one, where the CPU has it (avx512vnni on a CPU with both: the AVX-512 build, for testing it).
@@ -401,6 +432,11 @@ void Workers::run(int n, const std::function<void(int)>& fn) {
 }
 
 void cpu_experts_use_ggml(bool on) { g_use_ggml.store(on); }
+#if defined(STRATA_CPU_DOTS)
+void cpu_experts_use_rows(bool on) { g_rows.store(on); }
+#else
+void cpu_experts_use_rows(bool) {}
+#endif
 
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
     init_once();
@@ -520,6 +556,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     }
     const Ready* readyp = ready.data();
     const ReadyK4* readyk4p = ready_k4.data();
+    const bool rows_on = dk && g_rows.load(std::memory_order_relaxed);
+    const bool rows_gu = rows_on && (gu_k == kIq4xs || gu_k == kQ4k || gu_k == kQ5k);
+    // Q6_K: the rows kernel is the bits of ggml's product, which a down row alone takes (kQ6kDots off) as well
+    const bool rows_d = rows_on && k_d && (d_type == GGML_TYPE_Q4_K || d_type == GGML_TYPE_Q5_K ||
+                                           d_type == GGML_TYPE_Q6_K);
 #endif
 
     // The uses of one expert next to each other (by), and where each expert's run of them starts (run).
@@ -531,6 +572,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (i == 0 || experts[by[(size_t) i]].gate != experts[by[(size_t) i - 1]].gate) run.push_back(i);
     const int n_run = (int) run.size();
     run.push_back(n);
+#if defined(STRATA_CPU_DOTS)
+    if (g_rows_stats.on && rows >= 1 && rows <= 8) {
+        long long shared = 0;
+        for (int u = 0; u < n_run; ++u)
+            if (run[(size_t) u + 1] - run[(size_t) u] >= 2) shared += run[(size_t) u + 1] - run[(size_t) u];
+        g_rows_stats.calls[rows] += 1;
+        g_rows_stats.uses[rows] += n;
+        g_rows_stats.runs[rows] += n_run;
+        g_rows_stats.shared[rows] += shared;
+    }
+#endif
     // the runs in the order their products are taken: the late experts' last, so their reads go on meanwhile
     static thread_local std::vector<int> order;
     order.resize((size_t) n_run);
@@ -577,9 +629,56 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * kRowsPerTask, r1 = std::min(n_ff, r0 + kRowsPerTask);
+        // a use's gate and up values into its h, by the layer's activation
+        const auto put = [&](int j, int r, float g, float u) {
+            g *= e.gate_scale;
+            u *= e.up_scale;
+            if (fn.kind == Act::kGelu) {
+                hp[(size_t) j * n_ff + r] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * u;
+                return;
+            }
+            if (fn.kind == Act::kSitu) {
+                if (fn.lb > 0.f) u = fn.lb * std::tanh(u / fn.lb);
+                hp[(size_t) j * n_ff + r] = fn.beta * std::tanh(g / fn.beta) / (1.f + std::exp(-g)) * u;
+                return;
+            }
+            g = std::min(g, limit);
+            u = std::clamp(u, -limit, limit);
+            hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+        };
+#if defined(STRATA_CPU_DOTS)
+        const bool together = rows_gu && i1 - i0 >= 2;   // several tokens chose this expert: their rows at once
+#endif
         for (int r = r0; r < r1; ++r) {
             const uint8_t* gate = e.gate + (size_t) r * gu_row;
             const uint8_t* up = e.up + (size_t) r * u_row;
+#if defined(STRATA_CPU_DOTS)
+            if (together) {
+                for (int c0 = i0; c0 < i1; c0 += 4) {
+                    const int c = std::min(4, i1 - c0);
+                    float g[4], u[4];
+                    if (gu_k == kIq4xs) {
+                        const ReadyK4* rk[4];
+                        for (int k = 0; k < c; ++k) rk[k] = readyk4p + (size_t) experts[byp[c0 + k]].row * nb_gu;
+                        dk->iq4xs_rows[c]((const block_iq4_xs*) gate, rk, nb_gu, g);
+                        dk->iq4xs_rows[c]((const block_iq4_xs*) up, rk, nb_gu, u);
+                    } else {
+                        const block_q8_K* yk[4];
+                        for (int k = 0; k < c; ++k)
+                            yk[k] = (const block_q8_K*) (actp + (size_t) experts[byp[c0 + k]].row * a_bytes);
+                        if (gu_k == kQ4k) {
+                            dk->q4k_rows[c]((const block_q4_K*) gate, yk, nb_gu, g);
+                            dk->q4k_rows[c]((const block_q4_K*) up, yk, nb_gu, u);
+                        } else {
+                            dk->q5k_rows[c]((const block_q5_K*) gate, yk, nb_gu, g);
+                            dk->q5k_rows[c]((const block_q5_K*) up, yk, nb_gu, u);
+                        }
+                    }
+                    for (int k = 0; k < c; ++k) put(byp[c0 + k], r, g[k], u[k]);
+                }
+                continue;
+            }
+#endif
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
                 const uint8_t* a = actp + (size_t) experts[j].row * a_bytes;
@@ -602,21 +701,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     tg->vec_dot(n_embd, &g, 0, gate, 0, a, 0, 1);
                     tu->vec_dot(n_embd, &u, 0, up, 0, au, 0, 1);
                 }
-                g *= e.gate_scale;
-                u *= e.up_scale;
-                if (fn.kind == Act::kGelu) {
-                    hp[(size_t) j * n_ff + r] =
-                        0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * u;
-                    continue;
-                }
-                if (fn.kind == Act::kSitu) {
-                    if (fn.lb > 0.f) u = fn.lb * std::tanh(u / fn.lb);
-                    hp[(size_t) j * n_ff + r] = fn.beta * std::tanh(g / fn.beta) / (1.f + std::exp(-g)) * u;
-                    continue;
-                }
-                g = std::min(g, limit);
-                u = std::clamp(u, -limit, limit);
-                hp[(size_t) j * n_ff + r] = g / (1.f + std::exp(-g)) * u;
+                put(j, r, g, u);
             }
         }
     });
@@ -667,6 +752,21 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (int r = r0; r < r1; ++r) {
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
+#if defined(STRATA_CPU_DOTS)
+                if (rows_d && runp[u + 1] - runp[u] >= 2) {   // the tokens that chose this expert at once
+                    for (int c0 = runp[u]; c0 < runp[u + 1]; c0 += 4) {
+                        const int c = std::min(4, runp[u + 1] - c0);
+                        const block_q8_K* yk[4];
+                        float o[4];
+                        for (int k = 0; k < c; ++k) yk[k] = (const block_q8_K*) (hqp + (size_t) byp[c0 + k] * h_bytes);
+                        if (d_type == GGML_TYPE_Q6_K) dk->q6k_rows[c]((const block_q6_K*) down, yk, n_ff / 256, o);
+                        else if (d_type == GGML_TYPE_Q5_K) dk->q5k_rows[c]((const block_q5_K*) down, yk, n_ff / 256, o);
+                        else dk->q4k_rows[c]((const block_q4_K*) down, yk, n_ff / 256, o);
+                        for (int k = 0; k < c; ++k) s[byp[c0 + k]] = o[k];
+                    }
+                    continue;
+                }
+#endif
                 for (int i = runp[u]; i < runp[u + 1]; ++i) {
 #if defined(STRATA_CPU_DOTS)
                     if (d_k == kFp4) {
