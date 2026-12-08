@@ -177,8 +177,6 @@ class UnreadContentParts(unittest.TestCase):
                       self.template.render(msgs[0], tools=msgs[1], **msgs[2]))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class EmptyTurnsSwitch(unittest.TestCase):
@@ -340,3 +338,18 @@ class FencedJsonCallInWrapper(unittest.TestCase):
         other = [{"name": "other", "parameters": {}}]
         calls, text = self.run_parser(raw, len(raw), False, tools=other)
         self.assertEqual((calls, text), ([], raw))
+
+
+class ApostropheAfterInlineCode(unittest.TestCase):
+    """`#app`'s is a possessive: the call after it on the same line must still be a call (it went out as text)."""
+
+    def test_in_quote(self):
+        from serve.frontend import in_quote
+        self.assertFalse(in_quote("it falls into `#app`'s flow. Let me look:"))
+        self.assertFalse(in_quote("see (f)'s value"))
+        self.assertTrue(in_quote("The tag is '"))
+        self.assertTrue(in_quote("call `x` 'quoted"))
+
+
+if __name__ == "__main__":
+    unittest.main()

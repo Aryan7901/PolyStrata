@@ -1352,7 +1352,9 @@ def in_quote(line: str) -> bool:
                 next_word = i + 1 < n and _ascii_word(line[i + 1])
                 if sq:
                     sq = _escaped(line, i) or (prev_word and next_word)
-                elif not prev_word:
+                elif not prev_word and not (i > 0 and line[i - 1] in "`)]}" and next_word):
+                    # a quote after inline code or a bracket, before a letter, is an apostrophe: "`#app`'s flow"
+                    # had read as an opening quote, and the real call after it on that line went out as text
                     sq = True
             elif not dq and not sq:
                 if ch in _QUOTE_OPEN:
