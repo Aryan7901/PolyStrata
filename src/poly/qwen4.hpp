@@ -242,6 +242,8 @@ private:
     uint64_t ple_dec_calls_ = 0, ple_waits_ = 0, ple_ahead_n_ = 0, ple_ahead_used_ = 0;
     double ple_wait_us_ = 0;             ///< decode calls' time waiting for their rows (ple_settle())
     double ple_prompt_wait_us_ = 0;      ///< and the prompt's calls
+    int ple_check_fd_ = -1;              ///< Q4_PLE_CHECK=1: the table's file, read again to check the rows
+    uint64_t ple_check_off_ = 0, ple_checked_ = 0, ple_check_bad_ = 0;
 
     // device scratch
     float *xh_ = nullptr, *li_ = nullptr, *lo_ = nullptr, *gate_ = nullptr, *inj_a_ = nullptr, *inj_f_ = nullptr;
