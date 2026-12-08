@@ -160,6 +160,15 @@ void Qwen4::load_geometry() {
     // the cached experts' wide slot launches (kernels::native_mmvq_slots_wide; upstream 316008cc7 turns its
     // lane_slots_ on for Qwen4): the same bits, measured faster here.  STRATA_SLOTS_WARP=0 keeps them off.
     if (!std::getenv("STRATA_SLOTS_WARP")) kernels::native_mmvq_set_slots_wide(1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
+    // copies, as Inkling 2's do upstream (kernel_tables_; upstream f674f9fd4): the same tables reach the same
+    // buffers.  STRATA_QWEN4_KERNEL_TABLES=0 turns it off.
+    {
+        const char* v = std::getenv("STRATA_QWEN4_KERNEL_TABLES");
+        kernel_tables_ = !(v && v[0] == '0');
+    }
+#endif
     // this architecture puts no limit on a SwiGLU's inputs
     clamp_exp_.assign((size_t) n_layer_ + 1, INFINITY);
     clamp_shexp_ = clamp_exp_;
