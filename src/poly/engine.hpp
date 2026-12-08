@@ -732,7 +732,8 @@ protected:
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
     void fill_now();
-    void widen_stage(bool two_layers = false);
+    void widen_stage(bool two_layers = false, size_t rows_bytes = 0);
+    size_t read_part_floats() const;   ///< a call's rows of r_ in read() (the floats one of its halves holds)
     void narrow_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram();
@@ -1015,6 +1016,10 @@ protected:
     bool ring_async_ = true;                      ///< stage_ring: the copies are the stager's (STRATA_POLY_STAGE_ASYNC=0: this
                                                   ///< thread's, as upstream's ring)
     int stager_threads_ = 4;                      ///< the stager's copying threads (STRATA_POLY_STAGERS)
+    int read_rows_card_ = 2;                      ///< a read of up to this many calls keeps every call's rows on the
+                                                  ///< card (STRATA_POLY_READ_ROWS; 2: r_'s two halves, as before)
+    size_t stage_rows_ = 0;                       ///< bytes of rows the lent staging map holds past the buffer
+    float* stage_rows_at_ = nullptr;              ///< where (widen_stage(), read())
     bool ring_small_ = false;                     ///< stage_ring: a call alone that copies only the experts it routes
                                                   ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1)
     struct RingJob {
