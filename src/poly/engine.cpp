@@ -2854,6 +2854,8 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_ASYNC=0: the ring's copies on this thread, as upstream's (default: the stager's, ring_loop())
     if (const char* v = std::getenv("STRATA_POLY_STAGE_ASYNC"); v && *v) ring_async_ = v[0] != '0';
     if (const char* v = std::getenv("STRATA_POLY_STAGERS"); v && *v) stager_threads_ = std::clamp(std::atoi(v), 1, 32);
+    // STRATA_POLY_STAGE_RING_SMALL=1: the ring for a call alone that copies only the experts it routes to, too
+    if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = v[0] != '0';
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
@@ -4731,8 +4733,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
+    // STRATA_POLY_STAGE_RING_SMALL=1 (with the ring's stager): a call that copies only the experts it routes to (alone,
+    // under --stage-ahead tokens, the CPU computing a share beside it) has its rounds go through the halves too, each
+    // copied on the upload stream while the round before it is multiplied, where they went on the main stream
+    // between the products, the card waiting for each copy and the bus for each product.
     int ring_n = 0;
-    const bool ring = opt_.stage_ring && ahead && ring_plan(&ring_n);
+    const bool ring = opt_.stage_ring && (ahead || (ring_small_ && ring_async_)) && ring_plan(&ring_n);
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot) {
         if (ring_async_) return ring_push(LL, ex, m, slot);
@@ -5022,6 +5028,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
+        // The ring: the rounds whose copy is enqueued.  Those of the first two rounds that were not copied before the
+        // routing go now, ahead of the cached experts' products (the layer before is done with both halves), and each
+        // round's multiplications are followed by the copy of the round two on, into the half it has just left.
+        std::vector<char> ring_sent;
+        const auto round_rows = [&](int r) { return round_row_[(size_t) r + 1] - round_row_[(size_t) r]; };
+        if (ring) {
+            ring_sent.assign((size_t) n_round, 0);
+            for (int c = 0; c < n_early && c < n_round; ++c) ring_sent[(size_t) c] = 1;
+            for (int c = n_early; c < std::min(2, n_round); ++c)
+                if (round_rows(c) > 0) {
+                    ring_copy(L, group_.data() + round_[(size_t) c], round_[(size_t) c + 1] - round_[(size_t) c],
+                              (ring_base + (unsigned) c) & 1u);
+                    ring_sent[(size_t) c] = 1;
+                }
+        }
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
         if (rg > 0) Mmq::quantize(xn_, d_tok, mq_, gt, n_embd_, n_embd_, rg, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, d_tok, mqu_, ut, n_embd_, n_embd_, rg, st_);
@@ -5081,11 +5102,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = ring ? -1 : early ? 0 : kept;
-        // The ring: the rounds whose copy is enqueued.  Those of the first two rounds that were not copied before the
-        // routing go now (the layer before is done with both halves), and each round's multiplications are followed
-        // by the copy of the round two on, into the half it has just left.
-        std::vector<char> ring_sent;
-        const auto round_rows = [&](int r) { return round_row_[(size_t) r + 1] - round_row_[(size_t) r]; };
         // STRATA_POLY_STAGE_NEXT: the last call of this layer in a read goes on into the next MoE layer's rounds, the
         // ones copied ahead of its routing (plan_ahead() does not depend on it): round k of that layer is "round
         // n_round + k" of this one, copied into the half this call's round n_round + k - 2 leaves, or at once where
@@ -5130,16 +5146,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         };
         if (LN)   // the next layer's rounds whose half no round of this call takes
             for (int k = 0; k < nx_rounds && n_round + k - 2 < 0; ++k) next_copy(k);
-        if (ring) {
-            ring_sent.assign((size_t) n_round, 0);
-            for (int c = 0; c < n_early && c < n_round; ++c) ring_sent[(size_t) c] = 1;
-            for (int c = n_early; c < std::min(2, n_round); ++c)
-                if (round_rows(c) > 0) {
-                    ring_copy(L, group_.data() + round_[(size_t) c], round_[(size_t) c + 1] - round_[(size_t) c],
-                              (ring_base + (unsigned) c) & 1u);
-                    ring_sent[(size_t) c] = 1;
-                }
-        }
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
@@ -5203,8 +5209,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
     };
-    if (n_cpu == 0) {
-        card();
+    const auto ring_end = [&] {
         if (ring) {   // whatever the call copied is in before anything else reads or writes the buffer
             const bool all_ahead = n_ahead > 0 && n_round == n_early;
             // (with the next layer's rounds on their way into a half of this one's, the halves are not this layer's)
@@ -5225,6 +5230,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
             }
         }
+    };
+    if (n_cpu == 0) {
+        card();
+        ring_end();
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
         if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
         Clock::time_point done;
@@ -5240,6 +5249,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     h_cpu_, nullptr);
         const double cpu = ms_since(start);
         behind.wait();
+        ring_end();   // (the card's thread is done with st_)
         const double gpu = std::chrono::duration<double, std::milli>(done - start).count();
         stats_.cpu_ms += cpu;
         stats_.cpu_experts += (int64_t) host_.size();
