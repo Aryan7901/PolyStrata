@@ -1418,6 +1418,7 @@ void Engine::shrink_cache(size_t bytes) {
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
     fill_now();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");   // (upstream d72af6801)
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
@@ -2148,15 +2149,17 @@ void Engine::resize_card_cache(int mib) {
     metal_invalidate_graphs();
 #endif
     ck(cudaStreamSynchronize(cs(st_)), "resize");
-    const auto failed = [&] {
-        std::lock_guard<std::mutex> l(swap_m_);
-        return !swap_error_.empty();
-    };
-    for (int j = 0; j < n_swap_; ++j)   // one that is asked for is the follower's, now or in a moment
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
-    if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
-    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
-    for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
+    // The swaps on their way arrive first (settle_swaps(), which claims them as follow() does): an arrival dropped
+    // unclaimed kept its pool_ slot pinned for good (upstream ebd4158ae).  Then none is left with another's fields.
+    settle_swaps();
+    for (int j = 0; j < n_swap_; ++j) {
+        Swap& s = swap_[(size_t) j];
+        s.at.store(Swap::kFree);
+        s.adds = false;
+        s.from = -1;
+        s.takes = -1;
+        s.gets = -1;
+    }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     refill_.clear();
@@ -2558,6 +2561,7 @@ void Engine::follow(int written) {
         s.e = r.e;
         s.slot = r.slot;
         s.adds = true;
+        s.gets = -1;
         from_pool(s);
         s.mapped = !pool_ || kept_[(size_t) s.il * ne + (size_t) s.e];
         s.takes = -1;
@@ -5765,8 +5769,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");   // (upstream d72af6801)
     ck(cudaStreamSynchronize(cs(st_)), "read");
-    if (n_swap_ > 0) follow(0);
+    // the swaps on their way arrive before the read's first layer reads the cache, as run()'s do (upstream 868ca4edf)
+    settle_swaps();
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     const float scale = embed_scale();
@@ -5820,6 +5826,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+                if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
                 read_at_ = -1;
@@ -5870,6 +5877,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
         if (next_ && !host) {   // the rows are in r_, a call's in each half
             float* h = pass_rows(n);
             for (int c = 0; c < n_calls; ++c)
@@ -5880,6 +5888,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     } catch (...) {
         if (host) cudaStreamSynchronize(cs(rs_));
+        if (up_) cudaStreamSynchronize(cs(up_));
         shared_ahead_ = false;
         read_at_ = -1;
         r_ = r0;
