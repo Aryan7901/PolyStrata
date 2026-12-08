@@ -2254,6 +2254,7 @@ void Engine::widen_stage(bool two_layers, size_t rows_bytes, size_t base_wide) {
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
     if (stage_lent_ || wide <= stage_narrow_) return;
+    unpair_stage();
     up_sync("the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     const auto map_bytes = [&](size_t w, size_t rows) { return rows ? up_to(w + 256 + kTail, 256) + rows : w + 256 + kTail; };
@@ -2338,6 +2339,43 @@ void Engine::narrow_stage() {
     if (lent_.on) restore_cache();
     if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
     stage_cut_ = 0;
+}
+
+// STRATA_POLY_STAGE_RING_SMALL=2: the narrow buffer's twin right behind it, for the call under way, from VRAM the card
+// has free beyond a quarter of the reserve (as widen_stage() leaves), never from the cache: which experts are cached
+// stays the call's own.  False where it does not fit; the call then stages as before.
+bool Engine::pair_stage() {
+    if (stage_pair_) return true;
+    if (stage_lent_ || !vmm_ || !stage_) return false;
+    const size_t stride = up_to(stage_narrow_ + 256 + kTail, 256), gran = pool_on_ ? pg_ : grain_;
+    const size_t need = up_to(stride + stage_narrow_ + 256 + kTail, gran);
+    if (need > stage_map_.reserved || need <= stage_map_.mapped) return false;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (pool_on_) free_b = vpool_bytes();
+    const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+    if (free_b < need - stage_map_.mapped + quarter) return false;
+    const size_t had = stage_map_.mapped;
+    try {
+        vmm_map(stage_map_, need, SIZE_MAX, "the expert staging buffer");
+    } catch (const std::runtime_error&) {
+        if (stage_map_.mapped > had) vmm_unmap(stage_map_, had);
+        return false;
+    }
+    pair_stride_ = stride;
+    stage_pair_ = true;
+    return true;
+}
+
+void Engine::unpair_stage() {
+    if (!stage_pair_) return;
+    up_sync("the expert staging buffer");
+    ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+    vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
+    stage_pair_ = false;
+    staged_il_ = -1;
+    ring_il_ = -1;
+    ring_for_ = 0;
 }
 
 // STRATA_POLY_STAGE_RESTORE: the expert cache gives up `bytes` or a little more from its end for a read, as
@@ -3002,7 +3040,7 @@ void Engine::load(const Options& o) {
     // STAGE_NEXT=1, STAGE_RING_SMALL=1, READ_ROWS=8, READ_MIN=256
     if (const char* v = std::getenv("STRATA_POLY_FAST_READ"); v && *v && v[0] != '0') {
         opt_.stage_next = true;
-        ring_small_ = true;
+        ring_small_ = 1;
         read_rows_card_ = 8;
         read_min_ = 256;
     }
@@ -3016,7 +3054,7 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_RESTORE=0: a read's wider buffer is the expert cache's to give up, as before (restore_cache())
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RESTORE"); v && *v) stage_restore_ = v[0] != '0';
     // STRATA_POLY_STAGE_RING_SMALL=1: the ring for a call alone that copies only the experts it routes to, too
-    if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = v[0] != '0';
+    if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = std::clamp(std::atoi(v), 0, 2);
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
@@ -4899,7 +4937,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // copied on the upload stream while the round before it is multiplied, where they went on the main stream
     // between the products, the card waiting for each copy and the bus for each product.
     int ring_n = 0;
-    const bool ring = opt_.stage_ring && (ahead || (ring_small_ && ring_async_)) && ring_plan(&ring_n);
+    bool ring = opt_.stage_ring && (ahead || (ring_small_ == 1 && ring_async_)) && ring_plan(&ring_n);
+    // STRATA_POLY_STAGE_RING_SMALL=2: such a call's rounds are the narrow buffer's as without the ring, each copied
+    // into the buffer or the one beside it (pair_stage(), free VRAM the call gives back) while the other's round is
+    // multiplied: the same launches, so the same bits
+    if (opt_.stage_ring && !ahead && ring_small_ == 2 && ring_async_ && !stage_lent_ && pair_stage()) {
+        ring_n = (int) (stage_bytes_ / (L.gu_step + L.d_bytes));
+        ring_stride_ = pair_stride_;
+        ring_for_ = 0;   // ring_plan() works its halves out again
+        ring = ring_n >= 1;
+    }
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot) {
         if (ring_async_) return ring_push(LL, ex, m, slot);
@@ -6083,6 +6130,7 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     OnCard here(device_, split_);
     run(tokens, n);
+    unpair_stage();   // (STRATA_POLY_STAGE_RING_SMALL=2: the next call's cover() and follow() see the VRAM as before)
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
