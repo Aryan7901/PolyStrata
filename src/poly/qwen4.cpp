@@ -19,7 +19,9 @@
 #include <stdexcept>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace strata::poly {
 namespace {
@@ -552,11 +554,14 @@ Qwen4::~Qwen4() {
         std::fprintf(stderr,
                      "strata-poly: qwen4exp: n-gram rows: %llu asked, %llu from the row cache, %llu SSD reads (p50 %.0f, "
                      "p99 %.0f us), %llu keep-alive reads; decode calls %llu waited %.2f ms in all (%llu over 50 us); "
-                     "read ahead %llu tokens, %llu taken; prompt calls waited %.1f ms\n",
+                     "read ahead %llu tokens, %llu taken; prompt calls waited %.1f ms%s\n",
                      (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
                      s.percentile(0.5), s.percentile(0.99), (unsigned long long) s.keepalive_reads,
                      (unsigned long long) ple_dec_calls_, ple_wait_us_ / 1000.0, (unsigned long long) ple_waits_,
-                     (unsigned long long) ple_ahead_n_, (unsigned long long) ple_ahead_used_, ple_prompt_wait_us_ / 1000.0);
+                     (unsigned long long) ple_ahead_n_, (unsigned long long) ple_ahead_used_, ple_prompt_wait_us_ / 1000.0,
+                     ple_check_fd_ >= 0 ? ("; checked " + std::to_string(ple_checked_) + " rows against the file, " +
+                                           std::to_string(ple_check_bad_) + " differ").c_str() : "");
+        if (ple_check_fd_ >= 0) ::close(ple_check_fd_);
         ple_io_->close();
     }
     if (head_host_) cudaFreeHost(head_host_);
@@ -598,6 +603,12 @@ void Qwen4::after_load() {
     }
     rd->set_keepalive(3.0, 2.0);
     ple_io_ = std::move(rd);
+    // Q4_PLE_CHECK=1: every row a call gathers compared with the file's bytes, read again (buffered); the count of
+    // rows that differ is in the exit line.  A check of the reader, the row cache and the reads ahead.
+    if (const char* v = std::getenv("Q4_PLE_CHECK"); v && std::atoi(v) == 1) {
+        ple_check_fd_ = ::open(path->c_str(), O_RDONLY | O_CLOEXEC);
+        ple_check_off_ = offset;
+    }
     if (ple_file_) {
         ple_file_.reset();
         ple_tab_ = nullptr;
@@ -765,6 +776,22 @@ void Qwen4::ple_gather(int n) {
         }
         const size_t skip = (size_t) (pos_ - r->pos);
         if (r->pending) ple_settle(*r);
+        if (ple_check_fd_ >= 0) {   // Q4_PLE_CHECK: the rows against the file
+            std::vector<uint8_t> want(ple_row_);
+            std::vector<int32_t> ids((size_t) ple_heads_);
+            const auto before = [&](int64_t at) { return toks_[(size_t) at]; };
+            for (int t = 0; t < n; ++t) {
+                ple_rows_at(pos_ + t, toks_[(size_t) (pos_ + t)], before, ids.data());
+                for (int h = 0; h < ple_heads_; ++h) {
+                    const uint64_t at = ple_check_off_ + (uint64_t) ids[(size_t) h] * ple_row_;
+                    const bool ok = (uint64_t) ids[(size_t) h] < ple_rows_ &&
+                                    ::pread(ple_check_fd_, want.data(), ple_row_, (off_t) at) == (ssize_t) ple_row_;
+                    ++ple_checked_;
+                    if (!ok || std::memcmp(want.data(), r->src[skip + (size_t) t] + (size_t) h * ple_row_, ple_row_))
+                        ++ple_check_bad_;
+                }
+            }
+        }
         ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
         for (int t = 0; t < n; ++t)
             for (int h = 0; h < ple_heads_; ++h)
