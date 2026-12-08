@@ -1022,6 +1022,8 @@ protected:
     float* stage_rows_at_ = nullptr;              ///< where (widen_stage(), read())
     bool ring_small_ = false;                     ///< stage_ring: a call alone that copies only the experts it routes
                                                   ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1)
+    int read_min_ = -1;                           ///< a read of several calls goes layer by layer from this many tokens
+                                                  ///< (STRATA_POLY_READ_MIN; below 0: Options::stage_ahead, as before)
     struct RingJob {
         const Layer* L = nullptr;
         std::vector<int32_t> experts;

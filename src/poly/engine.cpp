@@ -2879,8 +2879,10 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_ASYNC=0: the ring's copies on this thread, as upstream's (default: the stager's, ring_loop())
     if (const char* v = std::getenv("STRATA_POLY_STAGE_ASYNC"); v && *v) ring_async_ = v[0] != '0';
     if (const char* v = std::getenv("STRATA_POLY_STAGERS"); v && *v) stager_threads_ = std::clamp(std::atoi(v), 1, 32);
-    // STRATA_POLY_READ_ROWS=N: a read of up to N calls keeps their rows on the card (default 2, as before)
-    if (const char* v = std::getenv("STRATA_POLY_READ_ROWS"); v && *v) read_rows_card_ = std::clamp(std::atoi(v), 2, 8);
+    // STRATA_POLY_READ_ROWS=N: a read of up to N (at most 16) calls keeps their rows on the card (default 2, as before)
+    if (const char* v = std::getenv("STRATA_POLY_READ_ROWS"); v && *v) read_rows_card_ = std::clamp(std::atoi(v), 2, 16);
+    // STRATA_POLY_READ_MIN=N: a read of N tokens or more in several calls goes layer by layer (default --stage-ahead)
+    if (const char* v = std::getenv("STRATA_POLY_READ_MIN"); v && *v) read_min_ = std::max(std::atoi(v), 1);
     // STRATA_POLY_STAGE_RING_SMALL=1: the ring for a call alone that copies only the experts it routes to, too
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = v[0] != '0';
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
@@ -6069,7 +6071,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead) {
+    // STRATA_POLY_READ_MIN: a read that a checkpoint (a mark) cuts into two calls under stage_ahead tokens copies each
+    // layer's experts once, not once a call: with 256 experts of 8 a token, 300 tokens route to nearly all of them
+    const int read_min = read_min_ > 0 ? read_min_ : opt_.stage_ahead;
+    if (n_calls == 1 || !mmq_ || all_cached() || n < read_min) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
