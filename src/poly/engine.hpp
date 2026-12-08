@@ -1015,6 +1015,8 @@ protected:
     bool ring_async_ = true;                      ///< stage_ring: the copies are the stager's (STRATA_POLY_STAGE_ASYNC=0: this
                                                   ///< thread's, as upstream's ring)
     int stager_threads_ = 4;                      ///< the stager's copying threads (STRATA_POLY_STAGERS)
+    bool ring_small_ = false;                     ///< stage_ring: a call alone that copies only the experts it routes
+                                                  ///< to goes through the halves too (STRATA_POLY_STAGE_RING_SMALL=1)
     struct RingJob {
         const Layer* L = nullptr;
         std::vector<int32_t> experts;
