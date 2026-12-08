@@ -2098,7 +2098,9 @@ void Engine::ensure_stage() {
     if (opt_.metal_balanced && all_cached()) return;
 #endif
     if (stage_wide_ > stage_narrow_) {
-        vmm_reserve(stage_map_, stage_wide_ + 256 + kTail);
+        // (STRATA_POLY_READ_ROWS: the rows of a read's calls past r_'s two, behind the buffer while a read lasts)
+        vmm_reserve(stage_map_, up_to(stage_wide_ + 256 + kTail, 256) +
+                                    (size_t) (read_rows_card_ - 2) * read_part_floats() * sizeof(float));
         // with the pool the buffer comes out of it, and out of the expert cache when the pool lacks the room
         if (pool_on_ && pool_claimed_ && exp_) {
             const size_t need = up_to(stage_narrow_ + 256 + kTail, pg_);
@@ -2242,13 +2244,20 @@ bool Engine::mind_card_vram() {
 // three rounds a call.  For the read the buffer grows to stage_wide_, which holds the layer, with VRAM the
 // expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
 // back.  VRAM the card does not give leaves the buffer as it was.
-void Engine::widen_stage(bool two_layers) {
+size_t Engine::read_part_floats() const {
+    return (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * (size_t) n_embd_;
+}
+
+// rows_bytes (STRATA_POLY_READ_ROWS): room for that many bytes of a read's rows behind the buffer, lent with it; where
+// it does not fit, the read keeps its rows in pinned memory as before (stage_rows_ says what is there).
+void Engine::widen_stage(bool two_layers, size_t rows_bytes) {
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
     if (stage_lent_ || wide <= stage_narrow_) return;
     up_sync("the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
-    const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
+    const auto map_bytes = [&](size_t w, size_t rows) { return rows ? up_to(w + 256 + kTail, 256) + rows : w + 256 + kTail; };
+    const size_t want = up_to(map_bytes(wide, rows_bytes), pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
@@ -2261,23 +2270,30 @@ void Engine::widen_stage(bool two_layers) {
         stage_cut_ = had - arena_.mapped;
     }
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
-    try {
-        vmm_map(stage_map_, wide + 256 + kTail, SIZE_MAX, "the expert staging buffer");
-    } catch (const std::runtime_error&) {
-        // STRATA_POLY_STAGE_NEXT's two layers did not fit (a frozen cache gives none back): one layer, as without it
-        bool one = false;
-        if (stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
-            try {
-                vmm_map(stage_map_, stage_wide1_ + 256 + kTail, SIZE_MAX, "the expert staging buffer");
-                wide = stage_wide1_;
-                one = true;
-            } catch (const std::runtime_error&) {
-            }
+    // what is tried, in turn: the width asked with the rows, one layer with the rows (STRATA_POLY_STAGE_NEXT's two
+    // layers did not fit: a frozen cache gives none back), one layer alone
+    struct Try {
+        size_t wide, rows;
+    };
+    std::vector<Try> tries{{wide, rows_bytes}};
+    if (stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) tries.push_back({stage_wide1_, rows_bytes});
+    if (rows_bytes) tries.push_back({std::min(wide, stage_wide1_ > stage_narrow_ ? stage_wide1_ : wide), 0});
+    bool mapped = false;
+    for (const Try& t : tries) {
+        try {
+            vmm_map(stage_map_, map_bytes(t.wide, t.rows), SIZE_MAX, "the expert staging buffer");
+        } catch (const std::runtime_error&) {
+            continue;
         }
-        if (!one) {
-            narrow_stage();
-            return;
-        }
+        wide = t.wide;
+        stage_rows_ = t.rows;
+        stage_rows_at_ = t.rows ? (float*) (stage_ + up_to(t.wide + 256 + kTail, 256)) : nullptr;
+        mapped = true;
+        break;
+    }
+    if (!mapped) {
+        narrow_stage();
+        return;
     }
     stage_bytes_ = wide;
     stage_two_ = wide > stage_wide1_ && stage_wide1_ > 0;
@@ -2295,6 +2311,8 @@ void Engine::narrow_stage() {
     vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
     stage_bytes_ = stage_narrow_;
     stage_two_ = false;   // (upstream 868ca4edf)
+    stage_rows_ = 0;
+    stage_rows_at_ = nullptr;
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
@@ -2854,6 +2872,8 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_ASYNC=0: the ring's copies on this thread, as upstream's (default: the stager's, ring_loop())
     if (const char* v = std::getenv("STRATA_POLY_STAGE_ASYNC"); v && *v) ring_async_ = v[0] != '0';
     if (const char* v = std::getenv("STRATA_POLY_STAGERS"); v && *v) stager_threads_ = std::clamp(std::atoi(v), 1, 32);
+    // STRATA_POLY_READ_ROWS=N: a read of up to N calls keeps their rows on the card (default 2, as before)
+    if (const char* v = std::getenv("STRATA_POLY_READ_ROWS"); v && *v) read_rows_card_ = std::clamp(std::atoi(v), 2, 8);
     // STRATA_POLY_STAGE_RING_SMALL=1: the ring for a call alone that copies only the experts it routes to, too
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING_SMALL"); v && *v) ring_small_ = v[0] != '0';
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
@@ -6071,9 +6091,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         behind.wait();
         return true;
     }
+    // STRATA_POLY_READ_ROWS: a read of up to read_rows_card_ calls keeps every call's rows on the card, the ones past
+    // r_'s two halves behind the staging buffer (lent with it), where they went down to pinned memory and up again
+    // every layer (33.5 MB a call each way for Qwen4's four streams) on the upload engine the experts take.
+    const size_t part_bytes = read_part_floats() * sizeof(float);
+    const bool keep_rows = n_calls > 2 && n_calls <= read_rows_card_ && !next_ && !split_;
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
     // would wait behind the next layer's experts on the card's one upload copy engine
-    widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && n_calls <= 2);
+    widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && (n_calls <= 2 || keep_rows),
+                keep_rows ? (size_t) (n_calls - 2) * part_bytes : 0);
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -6087,7 +6113,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const float scale = embed_scale();
     float* const r0 = r_;
     const int64_t pos0 = pos_;
-    const bool host = n_calls > 2;
+    const bool on_card = keep_rows && stage_rows_ >= (size_t) (n_calls - 2) * part_bytes && stage_rows_at_;
+    const bool host = n_calls > 2 && !on_card;
     if (host && h_res_rows_ < n) {   // for this read's tokens and some more, so that a longer one seldom asks again
         hfree(h_res_);
         h_res_ = nullptr;
@@ -6095,7 +6122,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         h_res_ = (float*) hmalloc((size_t) h_res_rows_ * r_bytes, "pinned memory");
     }
     const auto home = [&](int c) { return h_res_ + (size_t) calls_[(size_t) c].at * r_row; };
-    const auto half = [&](int c) { return r0 + (size_t) (host ? c % 2 : c) * part; };
+    const auto half = [&](int c) {
+        return host ? r0 + (size_t) (c % 2) * part : c < 2 ? r0 + (size_t) c * part : stage_rows_at_ + (size_t) (c - 2) * part;
+    };
     // call c's rows back into its half of r_, behind whatever the stream has there of the half's last call
     const auto fetch = [&](int c) {
         ck(cudaMemcpyAsync(half(c), home(c), (size_t) calls_[(size_t) c].m * r_bytes, cudaMemcpyHostToDevice,
