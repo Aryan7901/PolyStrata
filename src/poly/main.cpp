@@ -472,6 +472,27 @@ struct Session {
                     break;
                 }
             } else {
+                // STRATA_STATE_HASH=FILE: before the last token, a hash of the recurrent state and of this request's
+                // attention rows appended to FILE as "pos state_hash rows_hash", for bit-for-bit checks of a read
+                // that do not depend on where the last token's experts are
+                static const char* const state_hash = std::getenv("STRATA_STATE_HASH");
+                if (last && state_hash && *state_hash) {
+                    const auto fnv = [](const std::vector<uint8_t>& b) {
+                        uint64_t h = 1469598103934665603ull;
+                        for (uint8_t c : b) h = (h ^ c) * 1099511628211ull;
+                        return h;
+                    };
+                    std::vector<uint8_t> st(engine.state_bytes());
+                    engine.save_state(st.data());
+                    const int64_t from = r.resume, rows = i - r.resume;
+                    std::vector<uint8_t> rw(rows > 0 ? (size_t) rows * engine.row_bytes() : 0);
+                    if (rows > 0) engine.save_rows(from, rows, rw.data());
+                    if (FILE* f = std::fopen(state_hash, "a")) {
+                        std::fprintf(f, "%lld %016llx %016llx\n", (long long) i, (unsigned long long) fnv(st),
+                                     (unsigned long long) fnv(rw));
+                        std::fclose(f);
+                    }
+                }
                 if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last);
             }
