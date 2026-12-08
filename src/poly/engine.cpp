@@ -641,6 +641,14 @@ Engine::Engine() = default;
 Engine::~Engine() {
     next_.reset();
     OnCard here(device_, split_);
+    if (ring_thread_.joinable()) {   // the stager's copies, before the streams and buffers go
+        {
+            std::lock_guard<std::mutex> l(ring_m_);
+            ring_quit_ = true;
+        }
+        ring_cv_.notify_all();
+        ring_thread_.join();
+    }
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
     {
@@ -1419,7 +1427,7 @@ void Engine::shrink_cache(size_t bytes) {
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     settle_swaps();
     fill_now();
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");   // (upstream d72af6801)
+    up_sync("the expert cache");   // (upstream d72af6801)
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     struct Held {
@@ -2245,7 +2253,7 @@ void Engine::widen_stage(bool two_layers) {
     // STRATA_POLY_STAGE_NEXT: two layers' width only for a read whose layers copy the next one's experts (read())
     size_t wide = two_layers || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
     if (stage_lent_ || wide <= stage_narrow_) return;
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+    up_sync("the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
@@ -2289,7 +2297,7 @@ void Engine::widen_stage(bool two_layers) {
 // up for it, the most used experts it lacks.
 void Engine::narrow_stage() {
     if (!stage_lent_) return;
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
+    up_sync("the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
     stage_bytes_ = stage_narrow_;
@@ -2447,8 +2455,75 @@ void Engine::plan_ahead(Layer& L, int il) {
 // STRATA_POLY_STAGE_NEXT: the next layer's experts on their way into a half are not wanted any more: their copy is
 // done before the buffer is anything else's.
 void Engine::drop_ring_next() {
-    if (ring_next_il_ >= 0 && up_) ck(cudaStreamSynchronize(cs(up_)), "expert staging");
+    if (ring_next_il_ >= 0 && up_) up_sync("expert staging");
     ring_next_il_ = -1;
+}
+
+// STRATA_POLY_STAGE_ASYNC: the ring's copies (stage_copy() into a half on up_) go to the stager in order.  A copy into
+// a half waits on the card for that half's last read (ev_slot_free_), which the engine's thread recorded before it
+// pushed the job, and records the half's ready event; the engine's thread waits for the job to be enqueued
+// (ring_wait_half()) before its launches wait for that event.  A half is written again only once its round's launches
+// were enqueued behind that wait, so the events the stager waits for and records are the ones meant.
+void Engine::ring_push(const Layer& L, const int32_t* experts, int m, unsigned slot) {
+    if (!stagers_) stagers_ = std::make_unique<Workers>(stager_threads_);
+    if (!ring_thread_.joinable()) ring_thread_ = std::thread([this] { ring_loop(); });
+    staged_il_ = -1;   // stage()'s own note: the buffer holds other experts now
+    {
+        std::lock_guard<std::mutex> l(ring_m_);
+        RingJob j;
+        j.L = &L;
+        j.experts.assign(experts, experts + m);
+        j.half = slot;
+        j.at = (size_t) slot * ring_stride_;
+        j.seq = ++ring_pushed_;
+        ring_half_job_[slot & 1u] = j.seq;
+        ring_jobs_.push_back(std::move(j));
+    }
+    ring_cv_.notify_one();
+}
+
+void Engine::ring_wait(uint64_t job) {
+    if (job == 0 || !ring_thread_.joinable()) return;
+    std::unique_lock<std::mutex> l(ring_m_);
+    ring_done_cv_.wait(l, [&] { return ring_issued_ >= job || ring_error_; });
+    if (ring_error_) std::rethrow_exception(ring_error_);
+}
+
+void Engine::ring_wait_half(unsigned half) { ring_wait(ring_half_job_[half & 1u]); }
+
+void Engine::ring_drain() { ring_wait(ring_pushed_); }
+
+void Engine::up_sync(const char* what) {
+    ring_drain();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), what);
+}
+
+void Engine::ring_loop() {
+    cudaSetDevice(device_);
+    for (;;) {
+        RingJob j;
+        {
+            std::unique_lock<std::mutex> l(ring_m_);
+            ring_cv_.wait(l, [&] { return ring_quit_ || !ring_jobs_.empty(); });
+            if (ring_jobs_.empty()) return;
+            j = std::move(ring_jobs_.front());
+            ring_jobs_.pop_front();
+        }
+        std::exception_ptr failed;
+        try {
+            ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[j.half], 0), "expert staging");
+            stage_copy(*j.L, j.experts.data(), (int) j.experts.size(), up_, true, j.at);
+            ck(cudaEventRecord((cudaEvent_t) ev_slot_ready_[j.half], cs(up_)), "expert staging");
+        } catch (...) {
+            failed = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> l(ring_m_);
+            if (failed && !ring_error_) ring_error_ = failed;
+            ring_issued_ = j.seq;
+        }
+        ring_done_cv_.notify_all();
+    }
 }
 
 // STRATA_POLY_STAGE_RING: the staging buffer as two halves, each holding `*half` experts of the largest layer's size,
@@ -2783,6 +2858,9 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    // STRATA_POLY_STAGE_ASYNC=0: the ring's copies on this thread, as upstream's (default: the stager's, ring_loop())
+    if (const char* v = std::getenv("STRATA_POLY_STAGE_ASYNC"); v && *v) ring_async_ = v[0] != '0';
+    if (const char* v = std::getenv("STRATA_POLY_STAGERS"); v && *v) stager_threads_ = std::clamp(std::atoi(v), 1, 32);
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_NEXT"); v && *v) opt_.stage_next = v[0] != '0';
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
@@ -4592,9 +4670,9 @@ bool Engine::moe_card(Layer& L, int il, int n) {
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
 void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, size_t at) {
-    uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     staged_il_ = -1;   // whatever the buffer held
     if (!ring_staging_) {   // (the ring's own copies keep what the halves hold)
+        ring_drain();   // the stager's copies are enqueued before this one takes the pinned buffers
         ring_il_ = -1;
         if (ring_next_il_ >= 0) {   // STRATA_POLY_STAGE_NEXT: the next layer's copies are in before this one overwrites them
             for (int k = 0; k < ring_next_rounds_; ++k)
@@ -4603,6 +4681,12 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             ring_next_il_ = -1;
         }
     }
+    stage_copy(L, experts, m, stream, alone, at);
+}
+
+// stage()'s copy: through the two pinned buffers in turn onto `stream`, at `at` in the staging buffer.
+void Engine::stage_copy(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, size_t at) {
+    uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
     const int per = (int) (chunk_bytes_ / (step + L.d_bytes));
     for (int j0 = 0; j0 < m; j0 += per) {
@@ -4658,6 +4742,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool ring = opt_.stage_ring && ahead && ring_plan(&ring_n);
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot) {
+        if (ring_async_) return ring_push(LL, ex, m, slot);
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[slot], 0), "expert staging");
         ring_staging_ = true;
         stage(LL, ex, m, up_, false, (size_t) slot * ring_stride_);
@@ -5070,7 +5155,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             const unsigned slot = (ring_base + (unsigned) r) & 1u;
             const uint8_t* const sb = stage_ + (ring ? (size_t) slot * ring_stride_ : 0);   // this round's staged experts
             if (ring) {
-                if (rows > 0) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[slot], 0), "expert staging");
+                if (rows > 0) {
+                    ring_wait_half(slot);
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[slot], 0), "expert staging");
+                }
             } else if (r == kept) {
                 // the buffer has it
             } else if (r == 0 && early) {
@@ -5139,7 +5227,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 bool next = false;
                 for (int k = 0; k < (ring_next_il_ >= 0 ? ring_next_rounds_ : 0); ++k)
                     next = next || (unsigned) h == ((ring_next_base_ + (unsigned) k) & 1u);
-                if (!next) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
+                if (next) continue;
+                ring_wait_half((unsigned) h);
+                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
             }
         }
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
@@ -5985,7 +6075,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");   // (upstream d72af6801)
+    up_sync("read");   // (upstream d72af6801)
     ck(cudaStreamSynchronize(cs(st_)), "read");
     // the swaps on their way arrive before the read's first layer reads the cache, as run()'s do (upstream 868ca4edf)
     settle_swaps();
@@ -6049,7 +6139,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
-                if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+                up_sync("read");
                 ck(cudaStreamSynchronize(cs(st_)), "read");
                 shared_ahead_ = false;
                 read_at_ = -1;
@@ -6102,7 +6192,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+        up_sync("read");
         if (next_ && !host) {   // the rows are in r_, a call's in each half
             float* h = pass_rows(n);
             for (int c = 0; c < n_calls; ++c)
@@ -6113,6 +6203,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     } catch (...) {
         if (host) cudaStreamSynchronize(cs(rs_));
+        try {
+            ring_drain();
+        } catch (...) {
+        }
         if (up_) cudaStreamSynchronize(cs(up_));
         shared_ahead_ = false;
         read_at_ = -1;
