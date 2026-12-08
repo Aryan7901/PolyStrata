@@ -1445,6 +1445,135 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     return 0;
 }
 
+// --score FILE: teacher forcing.  The tokens go through the model a window at a time (window(), every one kept), and
+// for each position p from `from` the scores of the token after it are compared with the token that is there,
+// ids[p + 1]: one record a position, int32 p, int32 ids[p + 1], float its log-probability, int32 the likeliest token,
+// float KL(ref || this) over the reference's top list (the rest of either side's mass as one more outcome; NaN without
+// --score-ref), then `top` pairs (int32 id, float log-probability) of the likeliest tokens.  The file starts with
+// "Q4SC", int32 1, int32 top.  --score-ref FILE: such a file of another run over the same tokens.
+int score(Engine& engine, const std::vector<int32_t>& ids, const std::string& out_path, const std::string& ref_path,
+          int top, long long from) {
+    const int nv = engine.n_vocab(), w = std::max(1, engine.max_window());
+    if (ids.size() < 2) throw std::runtime_error("--score needs at least two tokens");
+    if (top < 0 || top > nv) throw std::runtime_error("--score-top: 0 to the vocabulary's size");
+    std::FILE* out = std::fopen(out_path.c_str(), "wb");
+    if (!out) throw std::runtime_error("--score: cannot write " + out_path);
+    std::FILE* ref = nullptr;
+    int32_t ref_top = 0;
+    const int32_t version = 1, top32 = top;
+    std::fwrite("Q4SC", 1, 4, out);
+    std::fwrite(&version, 4, 1, out);
+    std::fwrite(&top32, 4, 1, out);
+    if (!ref_path.empty()) {
+        ref = std::fopen(ref_path.c_str(), "rb");
+        char magic[4];
+        int32_t v = 0;
+        if (!ref || std::fread(magic, 1, 4, ref) != 4 || std::memcmp(magic, "Q4SC", 4) != 0 ||
+            std::fread(&v, 4, 1, ref) != 1 || v != 1 || std::fread(&ref_top, 4, 1, ref) != 1 || ref_top < 1)
+            throw std::runtime_error("--score-ref: not a score file with a top list: " + ref_path);
+    }
+    struct Rec {
+        int32_t p = 0, target = 0, best = 0;
+        float lp = 0, kl = 0;
+        std::vector<std::pair<int32_t, float>> tops;
+    };
+    using Tops = std::vector<std::pair<int32_t, float>>;
+    const auto row = [&](const float* l, int32_t p, int32_t target, const Tops* rt, Rec& r) {
+        float mx = l[0];
+        int32_t best = 0;
+        for (int i = 1; i < nv; ++i)
+            if (l[i] > mx) mx = l[i], best = i;
+        double sum = 0;
+        for (int i = 0; i < nv; ++i) sum += std::exp((double) (l[i] - mx));
+        const double lse = mx + std::log(sum);
+        r.p = p;
+        r.target = target;
+        r.best = best;
+        r.lp = (float) (l[target] - lse);
+        r.kl = NAN;
+        if (rt) {   // KL(P_ref || Q) over P's list and the rest of the mass
+            double kl = 0, ps = 0, qs = 0;
+            for (const auto& [id, lpr] : *rt) {
+                const double pr = std::exp((double) lpr), lq = l[id] - lse;
+                kl += pr * ((double) lpr - lq);
+                ps += pr;
+                qs += std::exp(lq);
+            }
+            const double pr = std::max(1.0 - ps, 1e-12), qr = std::max(1.0 - qs, 1e-12);
+            kl += pr * std::log(pr / qr);
+            r.kl = (float) std::max(kl, 0.0);
+        }
+        r.tops.clear();
+        if (top > 0) {
+            std::vector<int32_t> order((size_t) nv);
+            for (int i = 0; i < nv; ++i) order[(size_t) i] = i;
+            std::partial_sort(order.begin(), order.begin() + top, order.end(),
+                              [l](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+            for (int i = 0; i < top; ++i) r.tops.emplace_back(order[(size_t) i], (float) (l[order[(size_t) i]] - lse));
+        }
+    };
+    const auto read_ref = [&](Tops& rt, int32_t p, int32_t target) {
+        int32_t h[3];
+        float f[2];
+        if (std::fread(&h[0], 4, 1, ref) != 1 || std::fread(&h[1], 4, 1, ref) != 1 || std::fread(&f[0], 4, 1, ref) != 1 ||
+            std::fread(&h[2], 4, 1, ref) != 1 || std::fread(&f[1], 4, 1, ref) != 1)
+            throw std::runtime_error("--score-ref: the reference ends early");
+        if (h[0] != p || h[1] != target) throw std::runtime_error("--score-ref: the reference is over other tokens");
+        rt.resize((size_t) ref_top);
+        for (auto& [id, lp] : rt)
+            if (std::fread(&id, 4, 1, ref) != 1 || std::fread(&lp, 4, 1, ref) != 1)
+                throw std::runtime_error("--score-ref: the reference ends early");
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Rec> recs((size_t) w);
+    std::vector<Tops> rts((size_t) w);
+    const int64_t n = (int64_t) ids.size();
+    double lp_sum = 0;
+    long long scored = 0, calls = 0;
+    for (int64_t i = 0; i + 1 < n; ++calls) {
+        const int t = (int) std::min<int64_t>(w, n - 1 - i);
+        engine.window(ids.data() + i, t);
+        int first = 0;   // the window's rows that are scored: positions from `from` on
+        while (first < t && i + first < from) ++first;
+        if (ref)
+            for (int j = first; j < t; ++j) read_ref(rts[(size_t) j], (int32_t) (i + j), ids[(size_t) (i + j + 1)]);
+        std::vector<std::thread> pool;
+        for (int j = first; j < t; ++j)
+            pool.emplace_back([&, j] {
+                row(engine.logits_of(j), (int32_t) (i + j), ids[(size_t) (i + j + 1)], ref ? &rts[(size_t) j] : nullptr,
+                    recs[(size_t) j]);
+            });
+        for (std::thread& th : pool) th.join();
+        engine.keep(t);
+        for (int j = first; j < t; ++j) {
+            const Rec& r = recs[(size_t) j];
+            std::fwrite(&r.p, 4, 1, out);
+            std::fwrite(&r.target, 4, 1, out);
+            std::fwrite(&r.lp, 4, 1, out);
+            std::fwrite(&r.best, 4, 1, out);
+            std::fwrite(&r.kl, 4, 1, out);
+            for (const auto& [id, lp] : r.tops) {
+                std::fwrite(&id, 4, 1, out);
+                std::fwrite(&lp, 4, 1, out);
+            }
+            lp_sum += r.lp;
+            ++scored;
+        }
+        i += t;
+        if (calls % 512 == 0 || i + 1 >= n)
+            std::fprintf(stderr, "score: %lld of %lld positions, mean NLL %.5f, %.1f tok/s\n", (long long) i,
+                         (long long) n - 1, scored ? -lp_sum / (double) scored : 0.0,
+                         (double) i / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::fclose(out);
+    if (ref) std::fclose(ref);
+    std::fprintf(stderr, "score: %lld positions scored, mean NLL %.6f\n", scored, scored ? -lp_sum / (double) scored : 0.0);
+    std::fprintf(stderr, "experts in VRAM at the end: %d of %d (%.2f GiB), %lld MiB of VRAM free\n",
+                 engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
+                 (long long) engine.vram_free_mib());
+    return 0;
+}
+
 // --check-batch K: K prompts, the --tokens one without its first 0, 1, ... K-1 tokens, each answered greedily on
 // its own and then all of them together in their own sequences (Engine::step()).  Returns 1 when a token differs.
 int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new) {
@@ -1656,6 +1785,10 @@ void usage() {
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
                  "  --dump-layers          print a checksum of every layer's stages to stderr\n"
                  "  --top-probs N          with --tokens: print the N most likely ids of every step to stderr\n"
+                 "  --score FILE           with --tokens: teacher forcing - every position's log-probability of\n"
+                 "                         the token after it, its likeliest token and the --score-top N (default\n"
+                 "                         64) likeliest into FILE, a --window of tokens at a time; --score-ref FILE\n"
+                 "                         adds KL(that run || this) over its lists; --score-from P skips the first P\n"
                  "  --follow ID,ID,...     with --tokens: write these tokens in place of the ones picked, for\n"
                  "                         --top-probs of the same answer under other settings\n"
                  "  --tail-skip N          an expert outside VRAM that every token of a window ranks at place N+1\n"
@@ -1694,8 +1827,9 @@ int main(int argc, char** argv) {
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
-    int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
-    std::string images, pinned;
+    int top_probs = 0, lookup = 3, image_pad = -1, check = 0, score_top = 64;
+    long long score_from = 0;
+    std::string images, pinned, score_out, score_ref;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1782,6 +1916,10 @@ int main(int argc, char** argv) {
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
+        else if (a == "--score") score_out = val();
+        else if (a == "--score-ref") score_ref = val();
+        else if (a == "--score-top") score_top = std::atoi(val());
+        else if (a == "--score-from") score_from = std::atoll(val());
         else if (a == "--max-new") max_new = std::atoll(val());
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
@@ -1896,6 +2034,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("the prompt and --max-new together exceed --max-context");
         } else if (check > 0) {
             rc = check_batch(engine, ids, check, max_new);
+        } else if (!score_out.empty()) {
+            rc = score(engine, ids, score_out, score_ref, score_top, score_from);
         } else {
             Pictures pictures;
             if (!images.empty()) {
