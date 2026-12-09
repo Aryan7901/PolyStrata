@@ -1017,6 +1017,10 @@ int serve(Session& ss) {
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
     Sampler slot_sampler;
+    const int mtp_upto = [] {
+        const char* v = std::getenv("STRATA_BATCH_MTP_UPTO");
+        return v ? std::atoi(v) : 0;
+    }();
     std::vector<int> seqs, kept;
     std::vector<int32_t> feed, guess;
     std::vector<size_t> which;
@@ -1031,8 +1035,10 @@ int serve(Session& ss) {
                 feed.push_back(slots[b].next);
                 which.push_back(b);
             }
-        // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
-        const bool guessing = engine.steps_guesses();
+        // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it;
+        // with STRATA_BATCH_MTP_UPTO=N only while N slots or fewer write (a step with guesses reads the experts of
+        // twice the rows: on a card whose experts are mostly on the CPU, three slots ran faster without them)
+        const bool guessing = engine.steps_guesses() && (mtp_upto <= 0 || (int) seqs.size() <= mtp_upto);
         try {
             if (guessing) {
                 guess.resize(seqs.size());
