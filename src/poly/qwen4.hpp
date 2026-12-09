@@ -75,6 +75,9 @@ protected:
     bool merge_heads() const override;
     int64_t turn(int64_t row) const override;
     int picture_reach() const override { return kpool_ - 1; }
+    /// step(): every row's head in one call, each row with its own sequence's state, caches and tokens (rows_of_)
+    bool batch_heads() const override { return true; }
+    void copy_host_seq(int from, int to, int64_t pos) override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as
@@ -125,7 +128,9 @@ private:
     void hc_mix(const Hc& h, float* r, float* out, float* inject, int n, const float* post_x = nullptr,
                 const float* post_inject = nullptr, void* out_q8 = nullptr);
     void gdn(Block& B, int n);
+    void gdn_rows(Block& B, int n);
     void attn(Block& B, int64_t pos, int n);
+    void attn_rows(Block& B, int n);
     void attn_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
     void qsa_store(Block& B, int64_t pos, int n, const long long* at = nullptr);
     void dense_attend(Block& B, int64_t pos, int n, const long long* at = nullptr);
@@ -146,6 +151,7 @@ private:
     const int32_t* upload_axes(Axes& a, int64_t pos, int n, bool pool);
     Axes axes_, pool_axes_;
     void ple(Block& B, int n);
+    void ple_gather_rows(int n);
     int32_t ple_token(int64_t row) const;
     template <class Before> void ple_rows_at(int64_t p, int32_t cur, const Before& before, int32_t* rows) const;
     void ple_hash(int64_t pos, const int32_t* tokens, int n, int32_t* rows);
@@ -192,7 +198,15 @@ private:
     int sel_stride_ = 0;
     int dense_last_ = 0;     ///< the last position whose QSA attention is plain causal attention
     int mtp_window_ = 0;     ///< Q4_MTP_WINDOW: the draft block attends within its last this many rows (0: all)
-    int64_t ring_top_ = 0;   ///< the draft block's ring: the positions written last end here (save_card_rows())
+    /// What a sequence keeps on the host (--batch: one a sequence, bind() points toks_ at the bound one's): its
+    /// tokens by position, which PLE's n-gram hash reads, and where the draft block's ring's positions end.
+    struct SeqHost {
+        std::vector<int32_t> toks;
+        int64_t ring_top = 0;
+    };
+    std::vector<SeqHost> seq_host_;
+    int64_t& ring_top() { return seq_host_[(size_t) bound_].ring_top; }
+    int head_rows_ = 8;      ///< the most rows output_logits() rescores from the Q8_0 matrix (a window, step()'s rows)
     int chunk_ = 1;          ///< tokens attend() takes at a time
     bool hc_fused_ = false;  ///< fuse the mixers' activation preparation and reductions
     // Decode fusions ported from upstream 316008cc7 / eb5ff835a, each bit for bit the launches it replaces:
@@ -213,7 +227,7 @@ private:
     uint32_t ple_type_ = 0;
     uint64_t ple_rows_ = 0;
     uint64_t ple_offset_ = 0;           ///< the external table's byte offset in its GGUF
-    std::vector<int32_t> toks_;          ///< the bound sequence's tokens by position (PLE reads the ones before)
+    int32_t* toks_ = nullptr;            ///< the bound sequence's tokens by position (PLE reads the ones before)
     std::vector<int32_t> ple_idx_;       ///< a call's table rows
     // The output's shortlist (Inkling 2's; Q4_HEAD=0 turns it off): a Q4_0 copy of the output matrix scores every
     // token on the card, and the best of those are scored again from the Q8_0 matrix, which
@@ -234,6 +248,7 @@ private:
     struct PleRead {                     ///< a call's rows on their way: the call, its ticket and its raw rows
         int64_t pos = -1;
         int n = 0;
+        int seq = -1;                    ///< the sequence whose tokens these are (--batch)
         uint32_t ticket = 0;
         std::vector<uint32_t> rows;
         std::vector<uint8_t> raw;
@@ -243,12 +258,14 @@ private:
         bool decode = false;             ///< a decode call's (eval / window), for the wait figures
     };
     PleRead ple_reads_[2];
+    PleRead ple_rows_read_;              ///< step()'s rows' read (each row of its own sequence)
     int ple_next_ = 0;                   ///< which of the two the next issue takes
     // A verify window's tokens' rows read while the draft block guesses (ple_read_ahead()): token i of the window
     // at pos() + i in ple_ahead_[i].
     static constexpr int kPleAhead = 8, kPleAheadHeads = 64;
     struct PleAhead {
         int64_t pos = -1;
+        int seq = -1;
         int32_t tok = 0;
         uint32_t ticket = 0;
         std::vector<uint32_t> rows;

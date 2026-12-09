@@ -65,7 +65,7 @@ void Qwen4::load_geometry() {
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
-    if (opt_.batch > 0) throw std::runtime_error("--batch is not supported for qwen4exp models yet");
+    if (opt_.batch > 0 && opt_.kv_host) throw std::runtime_error("--kv-host takes one sequence (no --batch)");
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
@@ -440,9 +440,21 @@ void Qwen4::alloc_caches() {
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         ev_emb_ = ev;
         ck(cudaEventRecord(ev, cs(st_)), "cudaEventRecord");
-        toks_.assign((size_t) opt_.max_context, -1);
         ple_idx_.resize((size_t) rows_ * std::max(1, ple_heads_));
     }
+    // the bound sequence's host side (bind() calls this again for the sequence it takes)
+    if (seq_host_.size() <= (size_t) bound_) seq_host_.resize((size_t) bound_ + 1);
+    SeqHost& h = seq_host_[(size_t) bound_];
+    if (h.toks.empty()) h.toks.assign((size_t) opt_.max_context, -1);
+    toks_ = h.toks.data();
+}
+
+void Qwen4::copy_host_seq(int from, int to, int64_t pos) {
+    if (from == to || (size_t) std::max(from, to) >= seq_host_.size()) return;
+    const SeqHost& a = seq_host_[(size_t) from];
+    SeqHost& b = seq_host_[(size_t) to];
+    std::copy(a.toks.begin(), a.toks.begin() + std::min<int64_t>(pos, (int64_t) a.toks.size()), b.toks.begin());
+    b.ring_top = a.ring_top;
 }
 
 // Per-token buffers hold rows_ tokens, row after row.  The recurrent layer's and the attention's buffers are used
@@ -530,7 +542,9 @@ void Qwen4::assign_scratch() {
     iscore_ = fbuf((size_t) score_rows_ * score_stride_);
     part_ = fbuf(q4_sel_part_floats(kSplitTokens, n_head_, kSplits, head_dim_));
     if (head_short_ && !head_ids_ && scratch_) {
-        const size_t r = (size_t) std::max(opt_.window, 8);
+        // a window's rows, or step()'s (two a sequence with guesses)
+        head_rows_ = std::max({opt_.window, 8, (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1)});
+        const size_t r = (size_t) head_rows_;
         head_ids_ = (int*) dmalloc(r * kHeadTop * sizeof(int), "the output's shortlist");
         head_count_ = (int*) dmalloc(r * sizeof(int), "the output's shortlist");
         const std::vector<int> top(r, kHeadTop);   // every row rescores kHeadTop tokens
@@ -742,6 +756,7 @@ void Qwen4::ple_issue(int64_t pos, const int32_t* tokens, int n) {
     ple_hash(pos, tokens, n, (int32_t*) rows);
     r.pos = pos;
     r.n = n;
+    r.seq = bound_;
     r.decode = read_at_ < 0 && n <= opt_.window;
     r.ahead_mask = 0;
     const size_t H = (size_t) ple_heads_;
@@ -790,7 +805,7 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
             }
             a.pos = -1;
         }
-    } else if (ple_ahead_[i - 1].pos != pos - 1) {
+    } else if (ple_ahead_[i - 1].pos != pos - 1 || ple_ahead_[i - 1].seq != bound_) {
         return;
     }
     PleAhead& a = ple_ahead_[i];
@@ -803,6 +818,7 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
     }
     ple_rows_at(pos, a.tok, before, (int32_t*) a.rows.data());
     a.pos = pos;
+    a.seq = bound_;
     a.ticket = ple_io_->issue(a.rows.data(), (size_t) ple_heads_, a.raw.data()).id;
     ++ple_ahead_n_;
 }
@@ -818,7 +834,7 @@ void Qwen4::ple_gather(int n) {
         PleRead* r = nullptr;
         for (int q = 0; q < 2 && !r; ++q) {
             PleRead& c = ple_reads_[ple_next_ ^ 1 ^ q];
-            if (c.pos >= 0 && c.pos <= pos_ && pos_ + n <= c.pos + c.n) r = &c;
+            if (c.seq == bound_ && c.pos >= 0 && c.pos <= pos_ && pos_ + n <= c.pos + c.n) r = &c;
         }
         if (!r) {   // not asked for yet: a read()'s first call, or a call that did not go through run()
             ple_issue(pos_, tok_, n);
@@ -869,7 +885,8 @@ void Qwen4::ple_gather(int n) {
 // convolution over the gated values, both added to the streams (build_ple).
 void Qwen4::ple(Block& B, int n) {
     if (!tok_) throw std::logic_error("the PLE layer needs the call's tokens");
-    ple_gather(n);
+    if (rows_of_) ple_gather_rows(n);
+    else ple_gather(n);
     const size_t row_f = (size_t) ple_heads_ * ple_dim_;
     ck(cudaMemcpyAsync(emb_, h_emb_, (size_t) n * row_f * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
        "the n-gram rows");
@@ -880,14 +897,63 @@ void Qwen4::ple(Block& B, int n) {
     lin(B.ple_value, emb_, value, n);
     q4_ple_gate(key, r_, fp(B.ple_nk), fp(B.ple_nq), value, gated, n_embd_, hc_, n, rms_eps_, st_);
     q4_hc_norm(gated, fp(B.ple_nc), normed, n_embd_, hc_, n, rms_eps_, st_);
-    q4_ple_conv(normed, gated, B.hist, fp(B.ple_conv), r_, hcw, ple_taps_, ngram_, n, st_,
-                snap_bits_ ? snap_at_ + (B.hist - state_) : nullptr, rec_n_, snap_bits_);
+    if (rows_of_) {   // step(): each sequence's rows with its own convolution history
+        for (int i = 0, m; i < n; i += m) {
+            const int s = rows_of_[i].seq;
+            m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
+            float* snap = rows_of_[i].snap;
+            const size_t c = (size_t) i * hcw;
+            q4_ple_conv(normed + c, gated + c, seq_state(s, B.hist), fp(B.ple_conv), r_ + c, hcw, ple_taps_, ngram_, m,
+                        st_, snap ? snap + (B.hist - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+        }
+    } else {
+        q4_ple_conv(normed, gated, B.hist, fp(B.ple_conv), r_, hcw, ple_taps_, ngram_, n, st_,
+                    snap_bits_ ? snap_at_ + (B.hist - state_) : nullptr, rec_n_, snap_bits_);
+    }
     dbg("ple", 1, r_, n_embd_);
+}
+
+// ple_gather() for step()'s rows: row i is token tok_[i] at rows_of_[i].pos of its own sequence, whose tokens the
+// hash reads (a token and its guess: the guess's hash reads the token).  The rows are read and waited for here.
+void Qwen4::ple_gather_rows(int n) {
+    const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) ple_type_)->to_float;
+    const size_t H = (size_t) ple_heads_, row_f = H * ple_dim_;
+    int32_t* ids = ple_idx_.data();
+    for (int i = 0; i < n; ++i) {
+        const Row& r = rows_of_[i];
+        int32_t* T = seq_host_[(size_t) r.seq].toks.data();
+        T[(size_t) r.pos] = tok_[i];
+        ple_rows_at(r.pos, tok_[i], [&](int64_t at) { return T[(size_t) at]; }, ids + (size_t) i * H);
+    }
+    const uint8_t* raw = nullptr;
+    if (ple_io_) {
+        PleRead& b = ple_rows_read_;
+        if (b.raw.size() < (size_t) n * H * ple_row_) {
+            b.rows.resize((size_t) rows_ * H);
+            b.raw.resize((size_t) rows_ * H * ple_row_);
+        }
+        std::memcpy(b.rows.data(), ids, (size_t) n * H * sizeof(uint32_t));
+        b.pos = -1;
+        b.n = n;
+        b.decode = true;
+        b.ahead_mask = 0;
+        b.ticket = ple_io_->issue(b.rows.data(), (size_t) n * H, b.raw.data()).id;
+        b.pending = true;
+        ple_settle(b);
+        raw = b.raw.data();
+    }
+    ck(cudaEventSynchronize((cudaEvent_t) ev_emb_), "the n-gram rows");
+    for (int t = 0; t < n; ++t)
+        for (size_t h = 0; h < H; ++h) {
+            const uint8_t* src = raw ? raw + ((size_t) t * H + h) * ple_row_
+                                     : ple_tab_ + (size_t) ids[(size_t) t * H + h] * ple_row_;
+            to_float(src, h_emb_ + (size_t) t * row_f + h * ple_dim_, ple_dim_);
+        }
 }
 
 // The gated delta net, as Qwen3.5's with a sigmoid output gate.
 void Qwen4::gdn(Block& B, int n) {
-    if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
+    if (rows_of_) return gdn_rows(B, n);
     // Q4_FUSE_GDN (a few tokens): 11 launches -> 6.  The qkv|z and beta|alpha products whole, the convolution with
     // the query/key norm and the gates in one launch, the state, and the output's norm and gate with its Q8_1 for
     // ssm_out (ported from upstream eb5ff835a's q4_gdn_decode_fused; the same arithmetic as the launches below).
@@ -913,6 +979,50 @@ void Qwen4::gdn(Block& B, int n) {
                snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
     gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
              rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_, true);
+    lin(B.wo, gated_, ao_, n);
+}
+
+// gdn() for step()'s rows: the products for every row at once, the convolution and the state a sequence at a time
+// (one row, or a token and its guess), each with its own sequence's state, by the same launches as gdn()'s.
+void Qwen4::gdn_rows(Block& B, int n) {
+    const auto each = [&](auto&& f) {
+        for (int i = 0, m; i < n; i += m) {
+            const int s = rows_of_[i].seq;
+            m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
+            f(i, m, s, rows_of_[i].snap);
+        }
+    };
+    if (fuse_gdn_ && B.wqkvz.p && B.wba.p && s_dim_ == 128 && n < 16 && fpz_) {
+        const size_t xs = (size_t) conv_dim_ + d_inner_;
+        lin(B.wqkvz, xn_, fpz_, n, xq_);
+        lin(B.wba, xn_, fba_, n, xq_);
+        each([&](int i, int m, int s, float* snap) {
+            const size_t vh = (size_t) i * v_heads_;
+            q4_gdn_conv_gates(fpz_ + (size_t) i * xs, xs, fba_ + 2 * vh, fp(B.conv), seq_state(s, B.past),
+                              fqkv_ + (size_t) i * conv_dim_, fdec_ + vh, fshr_ + vh, fp(B.dt), fp(B.a), s_dim_,
+                              k_heads_, v_heads_, m, rms_eps_, st_, snap ? snap + (B.past - state_) : nullptr, rec_n_,
+                              snap ? 1u : 0u);
+            gdn_state(fqkv_ + (size_t) i * conv_dim_, fdec_ + vh, fshr_ + vh, seq_state(s, B.s),
+                      fgated_ + (size_t) i * d_inner_, s_dim_, v_heads_, k_heads_, m, st_,
+                      snap ? snap + (B.s - state_) : nullptr, rec_n_, snap ? 1u : 0u, fuse_state_ > 0 ? fuse_state_ : 32,
+                      fuse_state_ > 0);
+        });
+        q4_gdn_out_q8(fgated_, fpz_ + conv_dim_, xs, fp(B.o_norm), gq_, s_dim_, v_heads_, n, rms_eps_, st_);
+        lin(B.wo, fgated_, ao_, n, gq_);
+        return;
+    }
+    lin(B.wqkv, xn_, proj_, n, xq_);
+    lin(B.wz, xn_, z_, n, xq_);
+    lin(B.alpha, xn_, alpha_, n, xq_);
+    lin(B.beta, xn_, beta_, n, xq_);
+    each([&](int i, int m, int s, float* snap) {
+        const size_t c = (size_t) i * conv_dim_, h = (size_t) i * v_heads_, d = (size_t) i * d_inner_;
+        conv4_silu(proj_ + c, seq_state(s, B.past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
+                   snap ? snap + (B.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+        gdn_step(qkv_ + c, alpha_ + h, beta_ + h, fp(B.dt), fp(B.a), seq_state(s, B.s), z_ + d, fp(B.o_norm), gated_ + d,
+                 s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr, rec_n_,
+                 snap ? 1u : 0u, true);
+    });
     lin(B.wo, gated_, ao_, n);
 }
 
@@ -945,7 +1055,7 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, const long long* at) {
                 store_f16(vx, B.vals, w, row, c, st_);
             }
         }
-        ring_top_ = pos + n;
+        ring_top() = pos + n;
         return;
     }
     if (fp4()) {
@@ -1160,7 +1270,7 @@ void Qwen4::sparse_attend(Block& B, int64_t pos, int first, int n, const long lo
 }
 
 void Qwen4::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) throw std::logic_error("qwen4exp: step() rows are not supported");
+    if (rows_of_) return attn_rows(B, n);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the positions from the card
     int64_t first = pos;
     const int32_t* axes = at ? nullptr : turns(pos, n, &first);
@@ -1175,6 +1285,96 @@ void Qwen4::attn(Block& B, int64_t pos, int n) {
     if (dense > 0) dense_attend(B, pos, dense, at);
     if (dense < n) sparse_attend(B, pos, dense, n - dense, at);
     // Q4_FUSE_Q8: the gate and the Q8_1 of ssm_out's input in one launch (upstream 316008cc7's q4_mul_sigmoid_q8_1)
+    if (fuse_q8_ && gq_ && n < kStageRows && head_dim_ % 32 == 0 && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16) {
+        q4_mul_sigmoid_q8(att_, qg_ + head_dim_, gq_, head_dim_, n * n_head_, 2 * head_dim_, st_);
+        lin(B.wo, att_, ao_, n, gq_);
+        return;
+    }
+    mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+    lin(B.wo, att_, ao_, n);
+}
+
+// attn() for step()'s rows, each of its own sequence: the products for every row at once, and a sequence at a time
+// (one row, or a token and its guess) its keys and values, its indexer's ring and blocks and its attention in its own
+// sequence's caches, by the launches attn() records for that many tokens at that position.
+void Qwen4::attn_rows(Block& B, int n) {
+    if (B.kv_ring || B.host) throw std::logic_error("qwen4exp: step() rows take no ring or --kv-host caches");
+    const long long* at = at_;
+    const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_, iw = (size_t) idx_heads_ * idx_dim_;
+    const int w = n_kv_ * head_dim_, n_top = idx_top_k_ / kpool_;
+    const float scale = 1.f / std::sqrt((float) head_dim_), iscale = 1.f / std::sqrt((float) idx_dim_);
+    lin(B.wq, xn_, qg_, n, xq_);
+    lin(B.wk, xn_, kraw_, n, xq_);
+    lin(B.wv, xn_, v_, n, xq_);
+    lin(B.ik, xn_, ikr_, n);
+    lin(B.iq, xn_, iqr_, n);
+    const bool q8c = q8();
+    for (int i = 0, m; i < n; i += m) {
+        const Row& r = rows_of_[i];
+        const int s = r.seq;
+        m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
+        const long long* ai = at + 2 * i;
+        const int64_t p = r.pos;
+        head_norm_rope(qg_ + 2 * i * hq, 2 * head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
+                       theta_scale_, p, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, p, m,
+                       rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        // this sequence's caches
+        uint16_t* keys = B.keys ? (uint16_t*) seq_buf(s, B.keys) : nullptr;
+        uint16_t* vals = B.vals ? (uint16_t*) seq_buf(s, B.vals) : nullptr;
+        Kvq8 kq{}, vq{};
+        if (q8c) {
+            kq = Kvq8{(int8_t*) seq_buf(s, B.k_codes), (uint16_t*) seq_buf(s, B.k_scales)};
+            vq = Kvq8{(int8_t*) seq_buf(s, B.v_codes), (uint16_t*) seq_buf(s, B.v_scales)};
+        }
+        uint8_t* k4 = fp4() ? (uint8_t*) seq_buf(s, B.k_fp4) : nullptr;
+        uint8_t* v4 = fp4() ? (uint8_t*) seq_buf(s, B.v_fp4) : nullptr;
+        uint16_t* ring = (uint16_t*) seq_buf(s, B.ring);
+        uint16_t* pool = (uint16_t*) seq_buf(s, B.pool);
+        if (fp4()) {
+            q4_store_fp4(k_ + i * kv, k4, head_dim_, n_kv_, p, ai, m, 0, st_);
+            q4_store_fp4(v_ + i * kv, v4, head_dim_, n_kv_, p, ai, m, 0, st_);
+        } else if (q8c) {
+            store_q8_at(k_ + i * kv, (int8_t*) kq.codes, (uint16_t*) kq.scales, w, ai, m, 0, st_);
+            store_q8_at(v_ + i * kv, (int8_t*) vq.codes, (uint16_t*) vq.scales, w, ai, m, 0, st_);
+        } else {
+            store_f16_at(k_ + i * kv, keys, w, ai, m, 0, st_);
+            store_f16_at(v_ + i * kv, vals, w, ai, m, 0, st_);
+        }
+        q4_idx_store(ikr_ + i * idx_dim_, ring, ring_, idx_dim_, p, ai, m, st_);
+        q4_idx_pool(ring, ring_, pool, fp(B.ik_norm), idx_dim_, kpool_, n_rot_, theta_scale_, rms_eps_, p, ai, m, st_, 0,
+                    0, nullptr, sections_);
+        // the launches' sizes: as a call of m tokens at this sequence's position
+        const int64_t keep = pos_;
+        pos_ = p;
+        const int sized = room(m);
+        pos_ = keep;
+        const int dense = dense_rows(p, m);
+        if (dense > 0) {
+            if (fp4()) {
+                q4_sel_attend(q_ + i * hq, nullptr, nullptr, Kvq8{}, Kvq8{}, nullptr, 0, 0, kpool_, p, dense, part_,
+                              dense <= kSplitTokens ? kSplits : 1, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
+                              ai, k4, v4);
+            } else {
+                attend(q_ + i * hq, q8c ? nullptr : keys, q8c ? nullptr : vals, p, dense, score_, chunk_, att_ + i * hq,
+                       head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false, ai, std::min(sized, dense_last_ + 1), 0, kq,
+                       vq);
+            }
+        }
+        if (dense < m) {
+            const int c = m - dense;
+            const size_t f = (size_t) (i + dense);
+            const long long* a0 = ai + 2 * dense;
+            head_norm_rope(iqr_ + f * iw, idx_dim_, fp(B.iq_norm), iq_ + f * iw, idx_dim_, idx_heads_, n_rot_,
+                           theta_scale_, p + dense, c, rms_eps_, st_, nullptr, nullptr, sections_, a0 + 1);
+            q4_idx_score(iq_ + f * iw, pool, iscore_, score_stride_, idx_dim_, idx_heads_, kpool_, iscale, p + dense, c,
+                         st_, a0, sized / kpool_ + 1);
+            idx_select(iscore_, score_stride_, sel_ + f * sel_stride_, sel_stride_, n_top, kpool_, p + dense, c, st_, a0);
+            q4_sel_attend(q_ + f * hq, keys, vals, kq, vq, sel_ + f * sel_stride_, sel_stride_, n_top, kpool_, p + dense,
+                          c, part_, c <= kSplitTokens ? kSplits : 1, att_ + f * hq, head_dim_, n_head_, n_kv_, scale,
+                          st_, a0, k4, v4);
+        }
+    }
     if (fuse_q8_ && gq_ && n < kStageRows && head_dim_ % 32 == 0 && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16) {
         q4_mul_sigmoid_q8(att_, qg_ + head_dim_, gq_, head_dim_, n * n_head_, 2 * head_dim_, st_);
         lin(B.wo, att_, ao_, n, gq_);
@@ -1259,7 +1459,7 @@ void Qwen4::output_rows(int first, int rows, float* h) {
 void Qwen4::output_logits(const float* h, float* logits, int rows) {
     if (!head_short_) return lin(output_, h, logits, rows);
     lin(out_q4_, h, logits, rows);
-    if (rows > std::max(opt_.window, 8)) return;
+    if (rows > head_rows_) return;
     // a row's kHeadTop best by the approximation (the indexer's radix select, blocks of one token, the lower id first
     // among equals), then their logits from the Q8_0 matrix.  Inkling's margin list overflowed its cap on 20% of
     // Qwen4's rows (flat distributions), and a cut list can drop the best token.
@@ -1593,7 +1793,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         else sides = {{(uint8_t*) B.keys, 2 * crow}, {(uint8_t*) B.vals, 2 * crow}};
         // the draft block's ring holds the last kv_ring positions written: the rows before them are saved as zeros
         const int64_t R = B.kv_ring, P = R / kpool_;
-        const int64_t lo = R ? std::max(first, ring_top_ - R) : first, hi = R ? std::min(first + n, ring_top_) : first + n;
+        const int64_t lo = R ? std::max(first, ring_top() - R) : first, hi = R ? std::min(first + n, ring_top()) : first + n;
         for (const Side& s : sides) {
             if (lo > first || hi < first + n) std::memset(dst, 0, (size_t) n * s.row);
             each_run(lo, hi, R, [&](int64_t p, int64_t row, int64_t c) {
@@ -1604,7 +1804,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             dst += (size_t) n * s.row;
         }
         std::memset(dst, 0, (size_t) n * key);
-        const int64_t bl = R ? std::max(p0, ring_top_ / kpool_ - P) : p0, bh = R ? std::min(p1, ring_top_ / kpool_) : p1;
+        const int64_t bl = R ? std::max(p0, ring_top() / kpool_ - P) : p0, bh = R ? std::min(p1, ring_top() / kpool_) : p1;
         each_run(bl, bh, P, [&](int64_t b, int64_t slot, int64_t c) {
             ck(cudaMemcpy2D(dst + (size_t) (b * kpool_ + kpool_ - 1 - first) * key, kpool_ * key,
                             B.pool + (size_t) slot * idx_dim_, key, key, (size_t) c, cudaMemcpyDeviceToHost),
@@ -1647,7 +1847,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                "load rows");
         });
         src += all * key;
-        if (R) ring_top_ = first + n;
+        if (R) ring_top() = first + n;
         if (B.host && n > 0) {
             q4_hc_invalidate(B.hc, kpool_, first, nullptr, (int) n, st_);
             q4_hc_mirror(host_k(B), host_v(B), B.m_kc, B.m_ks, B.m_vc, B.m_vs, n_kv_ * head_dim_, first, nullptr, (int) n,

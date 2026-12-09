@@ -1325,6 +1325,7 @@ void Engine::copy_seq(int from, int to) {
         images_ = images;
         ++images_set_;
         ahead_pos_ = -1;
+        copy_host_seq(from, to, pos);
         hold(home);
     }
     if (next_) next_->copy_seq(from, to);

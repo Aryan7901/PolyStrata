@@ -598,6 +598,9 @@ protected:
     /// A call of n tokens from pos() is about to go through the layers (run(): tok_ holds its tokens).  Qwen4 starts
     /// the reads of its n-gram rows here, so that they come in while the first layer runs.
     virtual void call_start(int n) { (void) n; }
+    /// copy_seq(): sequence `to` (bound now) has just been given sequence `from`'s first `pos` rows and state on the
+    /// card.  An architecture copies what it keeps of a sequence on the host (Qwen4: its tokens for the n-gram hash).
+    virtual void copy_host_seq(int from, int to, int64_t pos) { (void) from, (void) to, (void) pos; }
     /// The caches an architecture keeps outside VRAM, for the rows below `end` (cover()).
     virtual void cover_host(int64_t end) { (void) end; }
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
