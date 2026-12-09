@@ -436,6 +436,12 @@ public:
     bool steps_guesses() const;
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
     void copy_seq(int from, int to);
+    /// Whether sequence s has its state and caches on the card.  With lazy_seqs() a sequence past the first gets
+    /// them when it is first bound, and release_seq() gives them back.
+    bool seq_made(int s) const { return s == bound_ || seqs_[(size_t) s].made; }
+    /// Sequence s (not the bound one) gives its state, caches and recordings back to the card: it holds nothing
+    /// afterwards, and the next bind() makes it again.  Returns the VRAM freed; mind_vram() hands it to the experts.
+    size_t release_seq(int s);
 
 protected:
     // ---- what an architecture supplies ----
@@ -564,6 +570,9 @@ protected:
     virtual bool merge_heads() const { return false; }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
+    /// --batch: the sequences past the first take no VRAM until they are bound (make_seq()), and can give it back
+    /// (release_seq()).  An architecture opts in; STRATA_POLY_LAZY_SLOTS=0 turns it off.
+    virtual bool lazy_seqs() const { return false; }
     /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
     /// the first of a sequence's two rows, where every recurrent layer leaves the state after it (at its place in
     /// state_, as a window's snapshots), for keep_step() to go back to; else null.
@@ -898,6 +907,7 @@ protected:
 #endif
     };
     struct Seq {
+        bool made = true;   ///< its state and caches are on the card (lazy_seqs())
         int64_t pos = 0, kv_rows = 0, kv_reach = 0, ahead_pos = -1;
         int32_t ahead_tok = 0;
         float* state = nullptr;
@@ -924,6 +934,10 @@ protected:
     size_t twin_mapped_ = 0;
     void park_bound();
     void take_bound(int s);
+    void make_seq();                 ///< the bound sequence's state and caches, made now (lazy_seqs())
+    void free_dev(void* p);          ///< a dmalloc() buffer given back
+    void drop_graph(void* g);        ///< a recording destroyed
+    size_t state_floats_ = 0;        ///< a sequence's state_ allocation
     void hold(int s);   ///< bind() on this card alone
     size_t other_rows() const;
     size_t budget_ = 0;          ///< their VRAM and the expert cache's together, as the cache was filled

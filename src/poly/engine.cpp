@@ -1281,9 +1281,97 @@ void Engine::take_bound(int s) {
     twin_v_ = std::exchange(q.twin_v, {});
     twin_mapped_ = std::exchange(q.twin_mapped, 0);
     bound_ = s;
+    if (!q.made) {
+        make_seq();
+        return;
+    }
     again_ = 0;
     alloc_caches();
     again_ = SIZE_MAX;
+}
+
+// The bound sequence, which has nothing on the card yet: room for its state and its buffers of a fixed size (as the
+// first sequence's), taken from the expert cache where the card has not that much free, then the state and
+// alloc_caches()'s buffers.  Its attention rows come as it grows (cover()).
+void Engine::make_seq() {
+    OnCard here(device_, split_);
+    Seq& q = seqs_[(size_t) bound_];
+    size_t need = state_floats_ * sizeof(float);
+    for (const Buf& b : seqs_[0].bufs) {
+        if (!b.per) need += b.bytes;
+        else if (!vmm_ || !opt_.kv_grow) need += (size_t) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
+    }
+    if (exp_ && !pool_on_) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4, want = need + quarter + (size_t(16) << 20);
+        if (free_b < want) shrink_cache(want - free_b);
+    }
+    pos_ = kv_rows_ = kv_reach_ = 0;
+    ahead_pos_ = -1;
+    state_ = (float*) dmalloc(state_floats_ * sizeof(float), "the recurrent state");
+    ck(cudaMemset(state_, 0, state_n_ * sizeof(float)), "the recurrent state");
+    if (draft_) hn_ = state_ + rec_n_;
+    again_ = SIZE_MAX;
+    alloc_caches();
+    q.made = true;
+    held_is_budget();
+    std::fprintf(stderr, "strata-poly: batch slot %d made on the card (%.0f MiB), %d experts in VRAM\n", bound_ - 1,
+                 (double) need / 1048576.0, cached_experts());
+}
+
+void Engine::free_dev(void* p) {
+    if (!p) return;
+    const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
+    if (it == dev_allocs_.end()) throw std::logic_error("free_dev: not a dmalloc() buffer");
+    dev_allocs_.erase(it);
+    ck(cudaFree(p), "giving VRAM back");
+}
+
+void Engine::drop_graph(void* g) {
+    if (!g) return;
+    const auto it = std::find(graphs_.begin(), graphs_.end(), g);
+    if (it != graphs_.end()) graphs_.erase(it);
+    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
+}
+
+size_t Engine::release_seq(int s) {
+    if (s <= 0 || s >= sequences() || s == bound_) throw std::logic_error("release_seq: not a sequence beside the bound one");
+    if (win_ > 0 || !step_seqs_.empty()) throw std::logic_error("release_seq: a window or step is not kept yet");
+    size_t freed = 0;
+    for (Engine* e = this; e; e = e->next_.get()) {
+        Seq& q = e->seqs_[(size_t) s];
+        if (!q.made || !e->lazy_seqs()) continue;
+        OnCard here(e->device_, e->split_);
+        ck(cudaDeviceSynchronize(), "release_seq");
+        // its recordings, and every step's (a step's head reads the buffers of its rows' sequences)
+        for (auto& v : q.heads) for (void* g : v) e->drop_graph(g);
+        for (auto& v : q.tail_heads) for (void* g : v) e->drop_graph(g);
+        for (auto& [k, g] : q.passes) e->drop_graph(g);
+        e->drop_graph(q.tail);
+        for (Layer& L : e->layers_) {
+            for (auto& [k, g] : L.rows_heads) e->drop_graph(g);
+            L.rows_heads.clear();
+        }
+        for (Kv& k : q.kv) {
+            freed += k.mapped;
+            e->vmm_free(k);
+        }
+        for (const Buf& b : q.bufs) {
+            const bool mapped = b.per && e->vmm_ && e->opt_.kv_grow;   // a kv_alloc() reservation, freed above
+            if (mapped) continue;
+            freed += b.per ? (size_t) ((e->opt_.max_context + b.per - 1) / b.per) * b.bytes : b.bytes;
+            e->free_dev(b.p);
+        }
+        freed += e->state_floats_ * sizeof(float);
+        e->free_dev(q.state);
+        if (q.twin_k.base) e->vmm_free(q.twin_k);
+        if (q.twin_v.base) e->vmm_free(q.twin_v);
+        q = Seq{};
+        q.made = false;
+        e->held_is_budget();
+    }
+    return freed;
 }
 
 void Engine::hold(int s) {
@@ -3332,6 +3420,7 @@ void Engine::alloc() {
     rec_n_ = recurrent_floats();
     state_n_ = rec_n_ + (draft_ ? (size_t) draft_width() : 0);
     const size_t state_floats = state_n_ + (draft_ ? (size_t) rows_ * draft_width() : 0);
+    state_floats_ = state_floats;
     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
     if (draft_) {
         hn_ = state_ + rec_n_;
@@ -3357,7 +3446,15 @@ void Engine::alloc() {
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
     seqs_.resize((size_t) opt_.batch + 1);
-    for (int s = 1; s <= opt_.batch; ++s) {
+    const bool lazy = opt_.batch > 0 && lazy_seqs() && [] {
+        const char* v = std::getenv("STRATA_POLY_LAZY_SLOTS");
+        return !(v && v[0] == '0');
+    }();
+    if (lazy) {
+        for (int s = 1; s <= opt_.batch; ++s) seqs_[(size_t) s].made = false;
+        std::fprintf(stderr, "strata-poly: %d batch slot(s), each made on the card when first used\n", opt_.batch);
+    }
+    for (int s = 1; s <= opt_.batch && !lazy; ++s) {
         park_bound();
         bound_ = s;
         pos_ = kv_rows_ = kv_reach_ = 0;

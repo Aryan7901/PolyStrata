@@ -77,6 +77,7 @@ protected:
     int picture_reach() const override { return kpool_ - 1; }
     /// step(): every row's head in one call, each row with its own sequence's state, caches and tokens (rows_of_)
     bool batch_heads() const override { return true; }
+    bool lazy_seqs() const override { return true; }
     void copy_host_seq(int from, int to, int64_t pos) override;
 
 private:

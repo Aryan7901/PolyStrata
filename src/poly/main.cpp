@@ -760,6 +760,8 @@ struct Slot {
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     Clock::time_point t0;
+    bool done = false;              // its answer has ended (BDONE, or BADM 0) and nothing writes in it
+    Clock::time_point idle;         // since when
 };
 
 // What a session file is bound to: this engine version, the model's files (each one's size, first and last MiB,
@@ -1055,6 +1057,8 @@ int serve(Session& ss) {
                 if (fin) {
                     std::printf("BDONE %zu %lld %s %.1f\n", which[i], sl.produced, fin, ms_since(sl.t0));
                     sl.active = false;
+                    sl.done = true;
+                    sl.idle = Clock::now();
                 }
                 return fin == nullptr;
             };
@@ -1112,6 +1116,35 @@ int serve(Session& ss) {
     long long ids_n = 0;
     bool text = true, failed = false;
     Clock::time_point piece_t0;
+    // A slot whose answer ended STRATA_SLOT_RELEASE_S seconds ago (default 10; a negative value: never) gives its
+    // VRAM back at the next request's start (Engine::release_seq(), where the architecture makes its slots when
+    // used): the expert cache takes it again, so a request that writes alone after the others ended runs as fast as
+    // before them.  What the slot held is gone; the conversation's next turn reads its prompt the usual way
+    // (from the conversation cache where it was parked there).
+    const double release_s = [] {
+        const char* v = std::getenv("STRATA_SLOT_RELEASE_S");
+        return v ? std::atof(v) : 10.0;
+    }();
+    const auto release_idle_slots = [&] {
+        if (release_s < 0) return;
+        size_t freed = 0;
+        int n_freed = 0;
+        const int had = engine.cached_experts();
+        for (size_t b = 0; b < slots.size(); ++b) {
+            Slot& sl = slots[b];
+            const int seq = (int) b + 1;
+            if (sl.active || !sl.done || (int) b == admit || seq == engine.bound() || !engine.seq_made(seq) ||
+                ms_since(sl.idle) < 1000.0 * release_s)
+                continue;
+            freed += engine.release_seq(seq);
+            ++n_freed;
+            sl = Slot{};
+        }
+        if (n_freed == 0) return;
+        engine.mind_vram();
+        std::fprintf(stderr, "strata-poly: %d idle batch slot(s) gave back %.2f GiB; the expert cache %d -> %d experts\n",
+                     n_freed, double(freed) / double(1ull << 30), had, engine.cached_experts());
+    };
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         for (const std::string& l : lines.take("BSTOP ")) {
             const int b = std::atoi(l.c_str() + 6);
@@ -1283,6 +1316,7 @@ int serve(Session& ss) {
         try {
             engine.bind(0);
             from_slot(ids);
+            release_idle_slots();
             ids_n = n;
             text = pictures.at.empty();
             ss.piece_calls = writing() ? 1 : kPiece;
@@ -1370,6 +1404,10 @@ int serve(Session& ss) {
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.t0 = Clock::now();
+            }
+            if (!goes_on) {
+                sl.done = true;
+                sl.idle = Clock::now();
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
@@ -1487,6 +1525,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     std::vector<std::vector<int32_t>> want((size_t) k), got((size_t) k);
     std::vector<int> seqs((size_t) k);
     std::vector<int32_t> next((size_t) k);
+    // the slots made first (Engine::lazy_seqs() makes them when bound, from the expert cache): the runs alone then
+    // see the expert cache the steps do
+    for (int j = 0; j < k; ++j) engine.bind(j + 1);
     for (int j = 0; j < k; ++j) {
         const std::vector<int32_t> p(ids.begin() + j, ids.end());
         engine.bind(0);
