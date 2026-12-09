@@ -425,7 +425,7 @@ void Qwen4::alloc_caches() {
                      opt_.max_context,
                      [&] { for (const Block& b : blocks_) if (b.hc.slots) return b.hc.slots; return 0; }(),
                      host_zc_ ? " (Q4_HOST_ZC=1: not used)" : "");
-    if (mtp_window_ > 0)
+    if (mtp_window_ > 0 && again_ == SIZE_MAX && bound_ == 0)
         std::fprintf(stderr, "strata-poly: qwen4exp: MTP attention window %d, ring %d rows\n",
                      mtp_window_, mtp_window_ + kRingSlack);
     const size_t att_ctx = (size_t) std::min(opt_.max_context, dense_last_ + 1);

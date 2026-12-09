@@ -997,10 +997,13 @@ int serve(Session& ss) {
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION "\n",
+                "batch_slots=%d slot_cache=%d sessions=1 pinned_tokens=%lld engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                (long long) engine.vram_free_mib(), (int) slots.size(), (long long) ss.kept.pinned_tokens());
+                (long long) engine.vram_free_mib(), (int) slots.size(),
+                // a request left alone in its slot may go on on the solo path, with guesses: GEN continues from
+                // what the slot holds (from_slot()), as the server asks of an engine that says slot_cache=1
+                !slots.empty() && ss.flags.o.checkpoints > 0 ? 1 : 0, (long long) ss.kept.pinned_tokens());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
 
