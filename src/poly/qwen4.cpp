@@ -1638,7 +1638,7 @@ void Qwen4::draft_out(int first, int rows, float* h) {
 // each token's embedding and h, the streams it pairs with (draft_width() a token).  Leaves the block's attention
 // mixer output in xn_ and xq_ and its scatter logits in inj_a_.
 float* Qwen4::draft_input(const int32_t* tokens, int64_t row, const float* h, int n) {
-    const size_t e = (size_t) n_embd_, hcw = (size_t) hc_ * n_embd_;
+    const size_t e = (size_t) n_embd_;
     if (!ev_hr_) {
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -1650,6 +1650,14 @@ float* Qwen4::draft_input(const int32_t* tokens, int64_t row, const float* h, in
     if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
     ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    draft_streams(h, n);
+    return r_;
+}
+
+// draft_input() from the n tokens' embeddings in cur_ on: the block's streams in r_, its attention mixer's output in
+// xn_ and xq_, its scatter logits in inj_a_.
+void Qwen4::draft_streams(const float* h, int n) {
+    const size_t e = (size_t) n_embd_, hcw = (size_t) hc_ * n_embd_;
     Block& B = blocks_[(size_t) n_layer_];
     rms_norm(cur_, fp(B.enorm), ao_, n_embd_, n, rms_eps_, st_);
     // one RMS over the token's whole hc * n_embd residual, then split into streams, as the reference MTP does (vLLM,
@@ -1665,7 +1673,58 @@ float* Qwen4::draft_input(const int32_t* tokens, int64_t row, const float* h, in
     }
     hc_mix(B.hc_attn, r_, xn_, inj_a_, n);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
-    return r_;
+}
+
+// The draft block over rows of different sequences (step() with guesses, Engine::draft_many() and keep_step()): row
+// i is tokens[i] at rows[i].pos of its sequence, with step_h_'s row i (the model's streams for the token before it).
+// The streams, mixers, experts and head take the rows together; the attention goes a row at a time with the row's
+// sequence bound, as draft_step()'s does (its ring's places are counted on the host).  With `out`, out[i] gets row
+// i's guess; without, the rows are only left in the block's caches (block_rows()).  The card is left working.
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const size_t e = (size_t) n_embd_;
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    } else {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+    }
+    for (int i = 0; i < n; ++i) {
+        hold(rows[i].seq);
+        input(tokens[i], rows[i].pos, h_r_ + (size_t) i * e);
+    }
+    copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
+    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    draft_streams(step_h_, n);
+    // a row at a time, the last first: each one's attention output lands in ao_'s first row and moves to its own
+    for (int i = n - 1; i >= 0; --i) {
+        hold(rows[i].seq);
+        shift_rows(i);
+        if (out) attn(B, rows[i].pos, 1);
+        else block_rows(rows[i].pos, 1);
+        shift_rows(-i);
+        if (out && i > 0)
+            ck(cudaMemcpyAsync(ao_ + (size_t) i * e, ao_, e * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "draft");
+    }
+    if (!out) return;
+    q4_hc_post(ao_, inj_a_, r_, n_embd_, hc_, n, st_);
+    hc_mix(B.hc_ffn, r_, xn_, inj_f_, n);
+    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    moe_router(L, n);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, n);
+    tok_ = nullptr;   // a guess's row has no token of the sequence
+    if (moe(L, n_layer_, n)) moe_add(n);
+    q4_hc_post(fo_, inj_f_, r_, n_embd_, hc_, n, st_);
+    hc_mix(B.head, r_, xn_, nullptr, n);
+    Dev head = head_short_ ? out_q4_ : output_;   // the matrix's first rows are the common tokens'
+    head.n_out = draft_rows();
+    lin(head, xn_, wlogits_, n);
+    finish_logits(wlogits_, n);
+    for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
 }
 
 // One token through the draft block at pos() + i; its scores into logits_, and its residual streams into hn_'s

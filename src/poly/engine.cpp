@@ -3435,7 +3435,8 @@ void Engine::alloc() {
     if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
-        step_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * n_embd_ * sizeof(float), "scratch");
+        // a sequence's input rows of its draft block (draft_width() a row): a token and a guess at most
+        step_h_ = (float*) dmalloc(size_t(2 * (opt_.batch + 1)) * draft_width() * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
     // window()'s, step()'s (two rows a sequence with guesses)
@@ -5901,12 +5902,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
            "logits");
         // with guesses: each row's output for its sequence's draft block, in its rows after the first, as window()
         // leaves them (draft_rows())
+        // (an architecture whose draft block reads more than the output, draft_width(), gives its rows: draft_out())
+        const size_t dw = (size_t) draft_width();
         if (guesses)
             for (int i = 0, j = 0; i < R; ++i, ++j) {
                 if (i > 0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
-                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * e_row, xn_ + (size_t) i * e_row,
-                                   e_row * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
-                   "step");
+                float* to = seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * dw;
+                if (dw != e_row) draft_out(i, 1, to);
+                else ck(cudaMemcpyAsync(to, xn_ + (size_t) i * e_row, e_row * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        cs(st_)),
+                        "step");
             }
         ck(cudaStreamSynchronize(cs(st_)), "step");
     }
@@ -5935,7 +5940,7 @@ void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) draft_width();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
     // where it guessed from it.
@@ -5965,7 +5970,7 @@ void Engine::keep_step(const int* kept) {
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
         // the output the next token pairs with
-        if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+        if (draft_) copy2(hn_ + (size_t) k * e, hn_, (int) e, nullptr, nullptr, 0, st_);
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;
@@ -6039,7 +6044,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) draft_width();
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;

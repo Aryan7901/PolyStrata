@@ -78,6 +78,9 @@ protected:
     /// step(): every row's head in one call, each row with its own sequence's state, caches and tokens (rows_of_)
     bool batch_heads() const override { return true; }
     bool lazy_seqs() const override { return true; }
+    /// step() with guesses (--batch-mtp): each sequence's recurrent layers leave their state after its first row
+    bool rows_snaps() const override { return true; }
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void copy_host_seq(int from, int to, int64_t pos) override;
 
 private:
@@ -152,6 +155,7 @@ private:
     const int32_t* upload_axes(Axes& a, int64_t pos, int n, bool pool);
     Axes axes_, pool_axes_;
     void ple(Block& B, int n);
+    void draft_streams(const float* h, int n);
     void ple_gather_rows(int n);
     int32_t ple_token(int64_t row) const;
     template <class Before> void ple_rows_at(int64_t p, int32_t cur, const Before& before, int32_t* rows) const;
