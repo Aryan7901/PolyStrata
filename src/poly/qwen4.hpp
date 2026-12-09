@@ -82,6 +82,7 @@ protected:
     bool rows_snaps() const override { return true; }
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void copy_host_seq(int from, int to, int64_t pos) override;
+    void move_host_seq(int from, int to) override;
 
 private:
     /// A hyper-connection mixer: its per-stream norm, its low-rank down projection (with the hc scatter logits as

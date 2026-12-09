@@ -457,6 +457,13 @@ void Qwen4::copy_host_seq(int from, int to, int64_t pos) {
     b.ring_top = a.ring_top;
 }
 
+void Qwen4::move_host_seq(int from, int to) {
+    if (from == to) return;
+    if (seq_host_.size() <= (size_t) std::max(from, to)) seq_host_.resize((size_t) std::max(from, to) + 1);
+    seq_host_[(size_t) to] = std::move(seq_host_[(size_t) from]);
+    seq_host_[(size_t) from] = SeqHost{};
+}
+
 // Per-token buffers hold rows_ tokens, row after row.  The recurrent layer's and the attention's buffers are used
 // in separate phases of a layer on the same stream, so they share one region; the n-gram embedding, ahead of
 // layer 1's mixer, works in the mixer's and the recurrent layer's buffers.

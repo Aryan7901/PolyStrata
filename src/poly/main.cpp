@@ -1109,13 +1109,19 @@ int serve(Session& ss) {
         size_t best = slots.size(), most = common(ss.kept.seq());
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
+            if (slots[b].active) continue;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
         if (best == slots.size()) return;
         engine.bind(0);
         ss.kept.leave();
-        engine.copy_seq((int) best + 1, 0);
-        ss.kept.adopt(slots[best].held);
+        // the slot's sequence becomes sequence 0 (no copy: the conversation is on the card once), and the slot is
+        // empty, made again when next used
+        std::vector<int32_t> held = std::move(slots[best].held);
+        engine.move_seq((int) best + 1, 0);
+        slots[best] = Slot{};
+        ss.kept.adopt(std::move(held));
+        engine.mind_vram();
     };
     // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
     // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
@@ -1397,8 +1403,12 @@ int serve(Session& ss) {
                                  n + 2 <= engine.max_context();
             sl = Slot{};
             try {
-                engine.copy_seq(0, admit + 1);
+                // the conversation moves into the slot (no copy: sequence 0 is made again, empty, and the rows it
+                // held are not on the card twice)
                 sl.held = ss.kept.seq();
+                ss.kept.leave();
+                engine.move_seq(0, admit + 1);
+                engine.mind_vram();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());

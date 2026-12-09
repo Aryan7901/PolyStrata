@@ -1296,11 +1296,8 @@ void Engine::take_bound(int s) {
 void Engine::make_seq() {
     OnCard here(device_, split_);
     Seq& q = seqs_[(size_t) bound_];
-    size_t need = state_floats_ * sizeof(float);
-    for (const Buf& b : seqs_[0].bufs) {
-        if (!b.per) need += b.bytes;
-        else if (!vmm_ || !opt_.kv_grow) need += (size_t) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
-    }
+    if (bound_ > 0) make_step_snap();   // the first slot made
+    const size_t need = state_floats_ * sizeof(float) + seq_fixed_;
     if (exp_ && !pool_on_) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -1316,8 +1313,9 @@ void Engine::make_seq() {
     alloc_caches();
     q.made = true;
     held_is_budget();
-    std::fprintf(stderr, "strata-poly: batch slot %d made on the card (%.0f MiB), %d experts in VRAM\n", bound_ - 1,
-                 (double) need / 1048576.0, cached_experts());
+    if (bound_ > 0)
+        std::fprintf(stderr, "strata-poly: batch slot %d made on the card (%.0f MiB), %d experts in VRAM\n", bound_ - 1,
+                     (double) need / 1048576.0, cached_experts());
 }
 
 void Engine::free_dev(void* p) {
@@ -1343,35 +1341,99 @@ size_t Engine::release_seq(int s) {
         Seq& q = e->seqs_[(size_t) s];
         if (!q.made || !e->lazy_seqs()) continue;
         OnCard here(e->device_, e->split_);
-        ck(cudaDeviceSynchronize(), "release_seq");
-        // its recordings, and every step's (a step's head reads the buffers of its rows' sequences)
-        for (auto& v : q.heads) for (void* g : v) e->drop_graph(g);
-        for (auto& v : q.tail_heads) for (void* g : v) e->drop_graph(g);
-        for (auto& [k, g] : q.passes) e->drop_graph(g);
-        e->drop_graph(q.tail);
-        for (Layer& L : e->layers_) {
-            for (auto& [k, g] : L.rows_heads) e->drop_graph(g);
-            L.rows_heads.clear();
-        }
-        for (Kv& k : q.kv) {
-            freed += k.mapped;
-            e->vmm_free(k);
-        }
-        for (const Buf& b : q.bufs) {
-            const bool mapped = b.per && e->vmm_ && e->opt_.kv_grow;   // a kv_alloc() reservation, freed above
-            if (mapped) continue;
-            freed += b.per ? (size_t) ((e->opt_.max_context + b.per - 1) / b.per) * b.bytes : b.bytes;
-            e->free_dev(b.p);
-        }
-        freed += e->state_floats_ * sizeof(float);
-        e->free_dev(q.state);
-        if (q.twin_k.base) e->vmm_free(q.twin_k);
-        if (q.twin_v.base) e->vmm_free(q.twin_v);
-        q = Seq{};
-        q.made = false;
+        freed += e->free_parked(q);
+        freed += e->drop_step_snap();
         e->held_is_budget();
     }
     return freed;
+}
+
+// step()'s states for guesses (Options::batch_mtp), when a slot is made and they are not
+void Engine::make_step_snap() {
+    if (step_snap_ || !opt_.batch_mtp || opt_.batch <= 0 || rec_n_ == 0 || !draft_) return;
+    const size_t bytes = size_t(opt_.batch + 1) * rec_n_ * sizeof(float);
+    if (exp_ && !pool_on_) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4, want = bytes + quarter + (size_t(16) << 20);
+        if (free_b < want) shrink_cache(want - free_b);
+    }
+    step_snap_ = (float*) dmalloc(bytes, "the recurrent state");
+}
+
+// step()'s states for guesses, once no slot is made (the next one made makes them again)
+size_t Engine::drop_step_snap() {
+    if (!step_snap_ || !lazy_seqs()) return 0;
+    for (int s = 1; s < sequences(); ++s)
+        if (seqs_[(size_t) s].made) return 0;
+    ck(cudaDeviceSynchronize(), "release_seq");
+    for (Layer& L : layers_) {
+        for (auto& [k, g] : L.rows_heads) drop_graph(g);
+        L.rows_heads.clear();
+    }
+    free_dev(step_snap_);
+    step_snap_ = nullptr;
+    return size_t(opt_.batch + 1) * rec_n_ * sizeof(float);
+}
+
+// A sequence that is not bound: its recordings, and every step's (a step's head reads the buffers of its rows'
+// sequences), its attention caches, buffers and state.  It holds nothing afterwards.
+size_t Engine::free_parked(Seq& q) {
+    size_t freed = 0;
+    if (!q.made) return 0;
+    ck(cudaDeviceSynchronize(), "release_seq");
+    for (auto& v : q.heads) for (void* g : v) drop_graph(g);
+    for (auto& v : q.tail_heads) for (void* g : v) drop_graph(g);
+    for (auto& [k, g] : q.passes) drop_graph(g);
+    drop_graph(q.tail);
+    for (Layer& L : layers_) {
+        for (auto& [k, g] : L.rows_heads) drop_graph(g);
+        L.rows_heads.clear();
+    }
+    for (Kv& k : q.kv) {
+        freed += k.mapped;
+        vmm_free(k);
+    }
+    for (const Buf& b : q.bufs) {
+        const bool mapped = b.per && vmm_ && opt_.kv_grow;   // a kv_alloc() reservation, freed above
+        if (mapped) continue;
+        freed += b.per ? (size_t) ((opt_.max_context + b.per - 1) / b.per) * b.bytes : b.bytes;
+        free_dev(b.p);
+    }
+    freed += state_floats_ * sizeof(float);
+    free_dev(q.state);
+    if (q.twin_k.base) vmm_free(q.twin_k);
+    if (q.twin_v.base) vmm_free(q.twin_v);
+    q = Seq{};
+    q.made = false;
+    return freed;
+}
+
+void Engine::move_seq(int from, int to) {
+    if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("move_seq: no such sequence");
+    if (win_ > 0 || !step_seqs_.empty()) throw std::logic_error("move_seq: a window or step is not kept yet");
+    if (!lazy_seqs()) throw std::logic_error("move_seq: the architecture makes its sequences at load");
+    if (from == to) return;
+    OnCard here(device_, split_);
+    const int home = bound_;
+    hold(from);   // made, if it was not
+    ck(cudaStreamSynchronize(cs(st_)), "move_seq");
+    park_bound();
+    free_parked(seqs_[(size_t) to]);
+    seqs_[(size_t) to] = std::move(seqs_[(size_t) from]);
+    seqs_[(size_t) from] = Seq{};
+    seqs_[(size_t) from].made = false;
+    for (Layer& L : layers_) {   // the steps' recordings name their rows' sequences
+        for (auto& [k, g] : L.rows_heads) drop_graph(g);
+        L.rows_heads.clear();
+    }
+    move_host_seq(from, to);
+    bound_ = -1;
+    take_bound(home);   // made again, when it is `from`
+    if (to > 0) make_step_snap();
+    drop_step_snap();
+    held_is_budget();
+    if (next_) next_->move_seq(from, to);
 }
 
 void Engine::hold(int s) {
@@ -3431,8 +3493,14 @@ void Engine::alloc() {
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
-    // step() with guesses: every sequence's state after its first row
-    if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
+    // --batch: whether the other sequences are made on the card only when used (make_seq())
+    const bool lazy = opt_.batch > 0 && lazy_seqs() && [] {
+        const char* v = std::getenv("STRATA_POLY_LAZY_SLOTS");
+        return !(v && v[0] == '0');
+    }();
+    // step() with guesses: every sequence's state after its first row (with lazy slots, made with the first slot:
+    // a request alone never steps, and keeps that VRAM for experts)
+    if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0 && !lazy)
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
         // a sequence's input rows of its draft block (draft_width() a row): a token and a guess at most
@@ -3447,10 +3515,9 @@ void Engine::alloc() {
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
     seqs_.resize((size_t) opt_.batch + 1);
-    const bool lazy = opt_.batch > 0 && lazy_seqs() && [] {
-        const char* v = std::getenv("STRATA_POLY_LAZY_SLOTS");
-        return !(v && v[0] == '0');
-    }();
+    for (const Buf& b : bufs_)
+        if (!b.per) seq_fixed_ += b.bytes;
+        else if (!vmm_ || !opt_.kv_grow) seq_fixed_ += (size_t) ((opt_.max_context + b.per - 1) / b.per) * b.bytes;
     if (lazy) {
         for (int s = 1; s <= opt_.batch; ++s) seqs_[(size_t) s].made = false;
         std::fprintf(stderr, "strata-poly: %d batch slot(s), each made on the card when first used\n", opt_.batch);

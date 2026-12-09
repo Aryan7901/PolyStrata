@@ -442,6 +442,10 @@ public:
     /// Sequence s (not the bound one) gives its state, caches and recordings back to the card: it holds nothing
     /// afterwards, and the next bind() makes it again.  Returns the VRAM freed; mind_vram() hands it to the experts.
     size_t release_seq(int s);
+    /// Sequence `to` becomes what sequence `from` holds, without a copy: their buffers on the card change places
+    /// (with the recordings that read them), what `to` held is given back, and `from` holds nothing (made again
+    /// when bound: the bound one at once).  lazy_seqs() architectures only.
+    void move_seq(int from, int to);
 
 protected:
     // ---- what an architecture supplies ----
@@ -610,6 +614,8 @@ protected:
     /// copy_seq(): sequence `to` (bound now) has just been given sequence `from`'s first `pos` rows and state on the
     /// card.  An architecture copies what it keeps of a sequence on the host (Qwen4: its tokens for the n-gram hash).
     virtual void copy_host_seq(int from, int to, int64_t pos) { (void) from, (void) to, (void) pos; }
+    /// move_seq(): sequence `to` takes what `from` keeps on the host, and `from` keeps nothing.
+    virtual void move_host_seq(int from, int to) { (void) from, (void) to; }
     /// The caches an architecture keeps outside VRAM, for the rows below `end` (cover()).
     virtual void cover_host(int64_t end) { (void) end; }
     /// The other names of a tensor or a metadata key in the files of this architecture, or null.
@@ -936,6 +942,10 @@ protected:
     void take_bound(int s);
     void make_seq();                 ///< the bound sequence's state and caches, made now (lazy_seqs())
     void free_dev(void* p);          ///< a dmalloc() buffer given back
+    size_t free_parked(Seq& q);      ///< a sequence's VRAM given back, while it is not bound; returns the bytes
+    void make_step_snap();           ///< step_snap_ made, with a slot (lazy_seqs())
+    size_t drop_step_snap();         ///< step_snap_ given back when no slot is made; returns the bytes
+    size_t seq_fixed_ = 0;           ///< a sequence's buffers of a fixed size (seq_alloc(), whole kv_alloc() ones)
     void drop_graph(void* g);        ///< a recording destroyed
     size_t state_floats_ = 0;        ///< a sequence's state_ allocation
     void hold(int s);   ///< bind() on this card alone
